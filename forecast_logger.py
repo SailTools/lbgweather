@@ -390,6 +390,7 @@ def main():
     print(f"Fetching forecasts at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
     om_forecasts = None
+    failed = []
     # Fetch Open-Meteo forecasts (GFS, ICON, GEM, JMA)
     try:
         om_forecasts = fetch_open_meteo_forecasts()
@@ -401,6 +402,7 @@ def main():
                 print(f"  {model_name.upper()}: already logged (issue: {data['issue_time']})")
     except Exception as e:
         print(f"  Open-Meteo error: {e}")
+        failed.append('Open-Meteo')
 
     # Fetch BOM forecast
     try:
@@ -415,6 +417,7 @@ def main():
             print("  BOM: no data available")
     except Exception as e:
         print(f"  BOM error: {e}")
+        failed.append('BOM')
 
     # BOM daily forecast, served as-is so the web UI needs no third-party fetch
     try:
@@ -427,6 +430,7 @@ def main():
             print(f"  BOM daily: {len(daily['data'])} days")
     except Exception as e:
         print(f"  BOM daily error: {e}")
+        failed.append('BOM daily')
 
     try:
         weekly = fetch_weekly()
@@ -436,6 +440,7 @@ def main():
             print(f"  Weekly: {len(weekly['time'])} hours, {len(weekly['models'])} models")
     except Exception as e:
         print(f"  Weekly error: {e}")
+        failed.append('Weekly')
 
     today = datetime.now(CANBERRA_TZ).date()
     for i in range(FORECAST_DAYS):
@@ -444,6 +449,12 @@ def main():
         except Exception as e:
             print(f"  summary error for {today + timedelta(days=i)}: {e}")
 
+    # non-zero exit lets cron alert on repeated failures
+    if failed:
+        print(f"  FAILED: {', '.join(failed)}")
+        return 1
+    return 0
+
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
