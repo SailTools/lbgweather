@@ -731,7 +731,10 @@
                 <div class="stat-row"><span>Last:</span><span id="lastRecord">--</span></div>
             </div>
         </div>
+    </div>
 
+    <!-- shown under both the daily and weekly views -->
+    <div id="shared" style="display: none;">
         <div class="forecast-section">
             <h3>BOM Forecast</h3>
             <div id="forecastGrid" class="forecast-grid">
@@ -784,6 +787,7 @@
             <a href="https://github.com/tridge/lbgweather" style="color: #3498db;">Source on GitHub</a>
         </p>
     </footer>
+    </div>
 
     <script>
         const isCompact = () => window.innerWidth <= 600;
@@ -1779,6 +1783,7 @@
             if (weeklyShown()) return;  // user switched to weekly during the load
             document.getElementById('loading').style.display = 'none';
             document.getElementById('content').style.display = 'none';
+            document.getElementById('shared').style.display = 'block';
             document.getElementById('error').style.display = 'block';
             document.getElementById('error').textContent = message;
         }
@@ -1788,6 +1793,7 @@
             document.getElementById('loading').style.display = 'none';
             document.getElementById('error').style.display = 'none';
             document.getElementById('content').style.display = 'block';
+            document.getElementById('shared').style.display = 'block';
         }
 
         // bumped by each loadData and showWeekly; a load that is no longer
@@ -1800,6 +1806,7 @@
             hideWeekly();
             document.getElementById('loading').style.display = 'block';
             document.getElementById('content').style.display = 'none';
+            document.getElementById('shared').style.display = 'none';
             document.getElementById('error').style.display = 'none';
 
             const isFuture = isFutureDate(dateStr);
@@ -2066,6 +2073,7 @@
             document.getElementById('content').style.display = 'none';
             document.querySelector('.model-selector').style.display = 'none';
             document.getElementById('weekly').style.display = 'block';
+            document.getElementById('shared').style.display = 'block';
             document.getElementById('weeklyBtn').classList.add('active');
             document.getElementById('dateDisplay').textContent = 'Next 8 days';
             history.replaceState(null, '', '#weekly');
