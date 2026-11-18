@@ -10,6 +10,7 @@ historical data for long-term model accuracy comparison.
 """
 
 import requests
+from requests.adapters import HTTPAdapter
 import json
 import os
 import sys
@@ -35,6 +36,46 @@ OPEN_METEO_MODELS = {
     'gem': 'gem_seamless',
     'jma': 'jma_seamless',
 }
+
+# Open-Meteo's GeoDNS sends Australia to a single server, which has had
+# day-long outages; if it fails, try their other regional servers directly
+OPEN_METEO_HOST = "api.open-meteo.com"
+OPEN_METEO_FALLBACK_IPS = ["167.114.211.86", "157.90.83.168"]
+
+
+class _PinnedHostAdapter(HTTPAdapter):
+    """Connect to a fixed IP while keeping SNI and cert checks for the real host."""
+    def __init__(self, host, **kwargs):
+        self._host = host
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs['server_hostname'] = self._host
+        kwargs['assert_hostname'] = self._host
+        super().init_poolmanager(*args, **kwargs)
+
+
+def open_meteo_get(params):
+    """GET the Open-Meteo forecast API, falling back to other servers."""
+    try:
+        resp = requests.get(OPEN_METEO_URL, params=params, timeout=(10, 30))
+        resp.raise_for_status()
+        return resp
+    except requests.RequestException as e:
+        err = e
+    for ip in OPEN_METEO_FALLBACK_IPS:
+        try:
+            with requests.Session() as s:
+                s.mount(f"https://{ip}/", _PinnedHostAdapter(OPEN_METEO_HOST))
+                resp = s.get(OPEN_METEO_URL.replace(OPEN_METEO_HOST, ip), params=params,
+                             headers={'Host': OPEN_METEO_HOST}, timeout=(10, 30))
+                resp.raise_for_status()
+            print(f"  Open-Meteo: used fallback server {ip} ({err.__class__.__name__})")
+            return resp
+        except requests.RequestException as e:
+            err = e
+    raise err
+
 
 # BOM API (Australia)
 BOM_HOURLY_URL = "https://api.weather.bom.gov.au/v1/locations/r3dp5e/forecasts/hourly"
@@ -69,8 +110,7 @@ def fetch_open_meteo_forecasts():
         'forecast_days': FORECAST_DAYS,
     }
 
-    resp = requests.get(OPEN_METEO_URL, params=params, timeout=30)
-    resp.raise_for_status()
+    resp = open_meteo_get(params)
     data = resp.json()
 
     hourly = data.get('hourly', {})
@@ -284,8 +324,7 @@ def fetch_weekly():
         'forecast_days': WEEKLY_DAYS,
         'wind_speed_unit': 'kn',
     }
-    resp = requests.get(OPEN_METEO_URL, params=params, timeout=30)
-    resp.raise_for_status()
+    resp = open_meteo_get(params)
     hourly = resp.json().get('hourly', {})
     times = hourly.get('time', [])
     models = {}
