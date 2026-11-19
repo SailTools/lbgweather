@@ -10,20 +10,26 @@ alert() {
 
 # Run a python script, tracking consecutive failures. Email after 3 in a row
 # (ignores one-off network blips), then daily while still failing, and once
-# more on recovery.
+# more on recovery. An alert is only counted as sent if sendmail succeeds, so
+# a failed send is retried next run.
+# State file: "<fails> <fails when last alerted, 0 = none, -1 = recovery unsent>"
 # usage: run_checked <script> <description of impact>
 run_checked() {
     local script=$1 impact=$2
     local state=$HOME/var/${script%.py}.fails
-    local out rc fails
+    local out rc fails alerted
     out=$(python3 $script 2>&1)
     rc=$?
     echo "$out"
-    fails=$(cat $state 2>/dev/null || echo 0)
+    read -r fails alerted 2>/dev/null < $state
+    [[ $fails =~ ^[0-9]+$ ]] || fails=0
+    [[ $alerted =~ ^-?[0-9]+$ ]] || alerted=0
     if [ $rc -ne 0 ]; then
+        # a pending recovery notice is moot once it fails again
+        [ $alerted -lt 0 ] && { fails=0; alerted=0; }
         fails=$((fails + 1))
-        echo $fails > $state
-        if [ $fails -eq 3 ] || [ $((fails % 24)) -eq 3 -a $fails -gt 3 ]; then
+        if { [ $alerted -eq 0 ] && [ $fails -ge 3 ]; } ||
+           { [ $alerted -gt 0 ] && [ $((fails - alerted)) -ge 24 ]; }; then
             alert "lbgweather: $script failing ($fails runs)" \
 "$script has failed $fails consecutive hourly runs (rc=$rc).
 $impact
@@ -31,17 +37,26 @@ $impact
 Last output:
 $out
 
-Log: ~lbgweather/wind/forecast.log"
+Log: ~lbgweather/wind/forecast.log" && alerted=$fails
         fi
-    else
-        if [ $fails -ge 3 ]; then
-            alert "lbgweather: $script recovered" \
+        save_state $state "$fails $alerted"
+    elif [ $alerted -ne 0 ]; then
+        if alert "lbgweather: $script recovered" \
 "$script succeeded after $fails failed runs.
 
-$out"
+$out"; then
+            rm -f $state
+        else
+            save_state $state "$fails -1"
         fi
+    else
         rm -f $state
     fi
+}
+
+save_state() {
+    mkdir -p "$(dirname $1)"
+    echo "$2" > "$1.tmp" && mv "$1.tmp" "$1" || echo "WARNING: cannot save $1"
 }
 
 (
