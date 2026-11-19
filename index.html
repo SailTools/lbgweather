@@ -190,6 +190,9 @@
         .weekly-step button { padding: 4px 10px; background: #bdc3c7; }
         .weekly-step button.active { background: #3498db; }
         .weekly-updated { color: #95a5a6; font-size: 12px; margin-left: auto; }
+        .weekly-subscribe { margin-top: 10px; font-size: 13px; color: #7f8c8d; }
+        .weekly-subscribe a { color: #3498db; }
+        .weekly-subscribe small { color: #95a5a6; }
         .weekly-scroll {
             overflow-x: auto;
             -webkit-overflow-scrolling: touch;
@@ -651,6 +654,13 @@
             <span class="weekly-updated" id="weeklyUpdated"></span>
         </div>
         <div class="weekly-scroll" id="weeklyScroll"></div>
+        <div class="weekly-subscribe">
+            &#128197; Add to your calendar:
+            <a href="webcal://lbgweather.au/forecast.ics">Apple / Outlook</a> &middot;
+            <a href="https://calendar.google.com/calendar/r?cid=webcal%3A%2F%2Flbgweather.au%2Fforecast.ics" target="_blank" rel="noopener">Google</a> &middot;
+            <a href="forecast.ics">.ics file</a>
+            <small>(updated hourly; Google Calendar only refreshes every 8&ndash;24 hours)</small>
+        </div>
     </div>
 
     <div id="content" style="display: none;">
