@@ -56,13 +56,19 @@ class _PinnedHostAdapter(HTTPAdapter):
         super().init_poolmanager(*args, **kwargs)
 
 
+def _check_open_meteo(resp):
+    # a 200 maintenance page or truncated body should also trigger fallback
+    resp.raise_for_status()
+    if 'hourly' not in resp.json():
+        raise ValueError('Open-Meteo response has no hourly data')
+    return resp
+
+
 def open_meteo_get(params):
     """GET the Open-Meteo forecast API, falling back to other servers."""
     try:
-        resp = requests.get(OPEN_METEO_URL, params=params, timeout=(10, 30))
-        resp.raise_for_status()
-        return resp
-    except requests.RequestException as e:
+        return _check_open_meteo(requests.get(OPEN_METEO_URL, params=params, timeout=(10, 30)))
+    except (requests.RequestException, ValueError) as e:
         err = e
     for ip in OPEN_METEO_FALLBACK_IPS:
         try:
@@ -70,10 +76,10 @@ def open_meteo_get(params):
                 s.mount(f"https://{ip}/", _PinnedHostAdapter(OPEN_METEO_HOST))
                 resp = s.get(OPEN_METEO_URL.replace(OPEN_METEO_HOST, ip), params=params,
                              headers={'Host': OPEN_METEO_HOST}, timeout=(10, 30))
-                resp.raise_for_status()
+                _check_open_meteo(resp)
             print(f"  Open-Meteo: used fallback server {ip} ({err.__class__.__name__})")
             return resp
-        except requests.RequestException as e:
+        except (requests.RequestException, ValueError) as e:
             err = e
     raise err
 
@@ -642,6 +648,10 @@ def main():
     # Fetch Open-Meteo forecasts (GFS, ICON, GEM, JMA)
     try:
         om_forecasts = fetch_open_meteo_forecasts()
+        missing = [m for m in OPEN_METEO_MODELS if m not in om_forecasts]
+        if missing:
+            print(f"  Open-Meteo: no data for {', '.join(missing)}")
+            failed.append('Open-Meteo')
         for model_name, data in om_forecasts.items():
             if log_forecast(model_name, data):
                 print(f"  {model_name.upper()}: logged {len(data['forecasts'])} forecast points "
@@ -663,6 +673,7 @@ def main():
                 print(f"  BOM: already logged (issue: {bom_data['issue_time']})")
         else:
             print("  BOM: no data available")
+            failed.append('BOM')
     except Exception as e:
         print(f"  BOM error: {e}")
         failed.append('BOM')
@@ -676,6 +687,9 @@ def main():
             os.makedirs(LATEST_DIR, exist_ok=True)
             write_json_atomic(os.path.join(LATEST_DIR, 'bom_daily.json'), daily)
             print(f"  BOM daily: {len(daily['data'])} days")
+        else:
+            print("  BOM daily: no data available")
+            failed.append('BOM daily')
     except Exception as e:
         print(f"  BOM daily error: {e}")
         failed.append('BOM daily')
@@ -686,6 +700,9 @@ def main():
             os.makedirs(LATEST_DIR, exist_ok=True)
             write_json_atomic(os.path.join(LATEST_DIR, 'weekly.json'), weekly)
             print(f"  Weekly: {len(weekly['time'])} hours, {len(weekly['models'])} models")
+        else:
+            print("  Weekly: no data available")
+            failed.append('Weekly')
     except Exception as e:
         print(f"  Weekly error: {e}")
         failed.append('Weekly')
