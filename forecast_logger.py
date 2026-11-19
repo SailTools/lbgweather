@@ -12,6 +12,7 @@ historical data for long-term model accuracy comparison.
 import requests
 from requests.adapters import HTTPAdapter
 import json
+import math
 import os
 import sys
 import tempfile
@@ -421,6 +422,214 @@ def backfill_summaries():
     print(f"Wrote {len(dates)} day summaries")
 
 
+# Subscribable calendar (webcal://lbgweather.au/forecast.ics): one all-day
+# event per day, summarising the sailing hours of the weekly forecast
+ICS_FILE = "forecast.ics"
+ICS_STATE = os.path.join(LATEST_DIR, "ics_days.json")
+ICS_MODEL = 'ecmwf'
+ICS_KEEP_DAYS = 14  # past days kept in the calendar
+ICS_START_HOUR = 5  # matches DAY_START_HOUR/DAY_END_HOUR in index.html
+ICS_END_HOUR = 21
+COMPASS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW']
+
+
+def compass(deg):
+    return COMPASS[int((deg % 360) / 45 + 0.5) % 8]
+
+
+def wmo_emoji(code, is_day=True):
+    if code is None:
+        return ''
+    if code <= 1:
+        return ('☀️' if code == 0 else '🌤️') if is_day else '🌙'
+    if code == 2:
+        return '⛅' if is_day else '☁️'
+    if code == 3:
+        return '☁️'
+    if code in (45, 48):
+        return '🌫️'
+    if 51 <= code <= 57 or 80 <= code <= 82:
+        return '🌦️'
+    if 61 <= code <= 67:
+        return '🌧️'
+    if 71 <= code <= 77 or code in (85, 86):
+        return '🌨️'
+    if code >= 95:
+        return '⛈️'
+    return ''
+
+
+def hour_label(h):
+    return f"{h % 12 or 12}{'am' if h < 12 else 'pm'}"
+
+
+def ics_day_events(weekly, bom_daily):
+    """Build {date: {summary, description}} for each forecast day."""
+    m = weekly.get('models', {}).get(ICS_MODEL)
+    if not m:
+        return {}
+    bom_text = {}
+    for d in (bom_daily or {}).get('data', []):
+        try:
+            date = datetime.fromisoformat(d['date'].replace('Z', '+00:00')).astimezone(CANBERRA_TZ)
+            bom_text[date.date().isoformat()] = d.get('extended_text') or d.get('short_text') or ''
+        except (KeyError, ValueError):
+            pass
+
+    days = {}
+    for i, t in enumerate(weekly['time']):
+        hour = int(t[11:13])
+        if ICS_START_HOUR <= hour <= ICS_END_HOUR:
+            days.setdefault(t[:10], []).append(i)
+
+    def val(var, i):
+        arr = m.get(var) or []
+        return arr[i] if i < len(arr) else None
+
+    events = {}
+    for date, idx in days.items():
+        wind = [(val('wind', i), val('dir', i)) for i in idx]
+        wind = [(w, d) for w, d in wind if w is not None and d is not None]
+        if not wind:
+            continue  # model range ends before this day
+        speeds = [w for w, _ in wind]
+        gusts = [g for g in (val('gust', i) for i in idx) if g is not None]
+        temps = [x for x in (val('temp', i) for i in idx) if x is not None]
+        rain = sum(x for x in (val('precip', i) for i in idx) if x is not None)
+        codes = [c for c in (val('code', i) for i in idx) if c is not None]
+        # speed-weighted mean direction, so calm hours don't dominate
+        u = sum(w * math.sin(math.radians(d)) for w, d in wind)
+        v = sum(w * math.cos(math.radians(d)) for w, d in wind)
+        mean_dir = compass(math.degrees(math.atan2(u, v)))
+
+        # peak wind: the calm early mornings make a min-max range uninformative
+        summary = f"{mean_dir} {round(max(speeds))} kt"
+        if gusts:
+            summary += f", gusts {round(max(gusts))}"
+        if temps:
+            summary += f" · {round(max(temps))}°"
+        if codes:
+            summary += f" {wmo_emoji(max(codes))}"
+        if rain >= 0.5:
+            summary += f" {rain:.0f}mm" if rain >= 1.5 else f" {rain:.1f}mm"
+
+        lines = []
+        if bom_text.get(date):
+            lines += [f"BOM: {bom_text[date]}", ""]
+        lines.append(f"{ICS_MODEL.upper()} (wind kt, gust):")
+        for i in idx:
+            h = int(weekly['time'][i][11:13])
+            if h % 3 != 2:  # 5, 8, 11, 14, 17, 20
+                continue
+            w, d, g = val('wind', i), val('dir', i), val('gust', i)
+            if w is None:
+                continue
+            row = f"{hour_label(h):>4} {compass(d) if d is not None else '?':>2} {round(w)}"
+            if g is not None:
+                row += f" g{round(g)}"
+            tp = val('temp', i)
+            if tp is not None:
+                row += f"  {round(tp)}°"
+            row += f" {wmo_emoji(val('code', i), val('day', i) != 0)}"
+            pr = val('precip', i)
+            if pr:
+                row += f" {pr:.1f}mm"
+            lines.append(row)
+        lines += ["", "https://lbgweather.au/#weekly"]
+        events[date] = {'summary': summary, 'description': '\n'.join(lines)}
+    return events
+
+
+def ics_escape(text):
+    return (text.replace('\\', '\\\\').replace(';', '\\;')
+            .replace(',', '\\,').replace('\n', '\\n'))
+
+
+def ics_fold(line):
+    """Fold to 75 octets per RFC 5545, without splitting UTF-8 characters."""
+    out, cur = [], b''
+    for ch in line:
+        b = ch.encode('utf-8')
+        if len(cur) + len(b) > (75 if not out else 74):
+            out.append(cur)
+            cur = b''
+        cur += b
+    out.append(cur)
+    return '\r\n '.join(x.decode('utf-8') for x in out)
+
+
+def write_ics(path=ICS_FILE):
+    with open(os.path.join(LATEST_DIR, 'weekly.json')) as f:
+        weekly = json.load(f)
+    try:
+        with open(os.path.join(LATEST_DIR, 'bom_daily.json')) as f:
+            bom_daily = json.load(f)
+    except (IOError, ValueError):
+        bom_daily = None
+    try:
+        with open(ICS_STATE) as f:
+            state = json.load(f)
+    except (IOError, ValueError):
+        state = {}
+
+    # keep the last forecast for past days; forecast days are replaced
+    today = datetime.now(CANBERRA_TZ).date()
+    updated = weekly.get('updated', '')
+    for date, ev in ics_day_events(weekly, bom_daily).items():
+        if date >= today.isoformat():
+            ev['updated'] = updated
+            state[date] = ev
+    cutoff = (today - timedelta(days=ICS_KEEP_DAYS)).isoformat()
+    state = {d: e for d, e in state.items() if d >= cutoff}
+    write_json_atomic(ICS_STATE, state)
+
+    now = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    lines = [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'PRODID:-//lbgweather.au//Wind Forecast//EN',
+        'CALSCALE:GREGORIAN',
+        'METHOD:PUBLISH',
+        'X-WR-CALNAME:LBG Wind Forecast',
+        'X-WR-CALDESC:Lake Burley Griffin wind and weather forecast from lbgweather.au',
+        'X-WR-TIMEZONE:Australia/Sydney',
+        'REFRESH-INTERVAL;VALUE=DURATION:PT1H',
+        'X-PUBLISHED-TTL:PT1H',
+    ]
+    for date in sorted(state):
+        ev = state[date]
+        d = datetime.strptime(date, '%Y-%m-%d').date()
+        desc = ev['description']
+        if ev.get('updated'):
+            upd = datetime.fromisoformat(ev['updated'].replace('Z', '+00:00')).astimezone(CANBERRA_TZ)
+            desc += f"\nForecast issued {upd.strftime('%a %-d %b %-I:%M%p').replace('AM', 'am').replace('PM', 'pm')}"
+        lines += [
+            'BEGIN:VEVENT',
+            f'UID:{d.strftime("%Y%m%d")}-wind@lbgweather.au',
+            f'DTSTAMP:{now}',
+            f'DTSTART;VALUE=DATE:{d.strftime("%Y%m%d")}',
+            f'DTEND;VALUE=DATE:{(d + timedelta(days=1)).strftime("%Y%m%d")}',
+            f'SUMMARY:{ics_escape(ev["summary"])}',
+            f'DESCRIPTION:{ics_escape(desc)}',
+            'URL:https://lbgweather.au/#weekly',
+            'TRANSP:TRANSPARENT',
+            'END:VEVENT',
+        ]
+    lines.append('END:VCALENDAR')
+    body = '\r\n'.join(ics_fold(x) for x in lines) + '\r\n'
+
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+            f.write(body)
+        os.chmod(tmp, 0o664)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    return len(state)
+
+
 def main():
     if '--backfill' in sys.argv:
         backfill_summaries()
@@ -480,6 +689,13 @@ def main():
     except Exception as e:
         print(f"  Weekly error: {e}")
         failed.append('Weekly')
+
+    try:
+        n = write_ics()
+        print(f"  Calendar: {n} days")
+    except Exception as e:
+        print(f"  Calendar error: {e}")
+        failed.append('Calendar')
 
     today = datetime.now(CANBERRA_TZ).date()
     for i in range(FORECAST_DAYS):
