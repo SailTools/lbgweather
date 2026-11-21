@@ -91,7 +91,8 @@ class SignupTest(unittest.TestCase):
         return db.execute('SELECT * FROM signups WHERE id=?', (sid,)).fetchone()
 
     def test_waiver_endpoint(self):
-        self.assertEqual(self.waiver['version'], 'v1')
+        self.assertEqual(self.waiver['version'], 'v2')
+        self.assertIn('may pass on my name', self.waiver['text'])
         self.assertIn('Clauses 7 and 8', self.waiver['text'])
 
     def test_adult_ok(self):
