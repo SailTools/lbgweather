@@ -116,6 +116,7 @@
             age: v('age'), weight_kg: v('weight_kg'), height_cm: v('height_cm'),
             sailing_notes: v('sailing_notes'),
             windsurf_notes: v('windsurf_notes'),
+            other_notes: v('other_notes'),
             emergency_name: v('emergency_name'), emergency_relationship: v('emergency_relationship'),
             emergency_phone: v('emergency_phone'),
             guardian_name: minor ? v('guardian_name') : '',

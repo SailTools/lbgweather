@@ -142,6 +142,8 @@ def validate(data, waiver):
                                     'Previous sailing experience', max_len=1000)
     r['windsurf_notes'] = clean_text(data.get('windsurf_notes'), 'windsurf_notes',
                                      'Previous windsurfing experience', max_len=1000)
+    r['other_notes'] = clean_text(data.get('other_notes'), 'other_notes',
+                                  'Other notes', max_len=1000, required=False)
     r['emergency_name'] = clean_text(data.get('emergency_name'), 'emergency_name',
                                      'Emergency contact name', min_len=2)
     r['emergency_relationship'] = clean_text(data.get('emergency_relationship'),

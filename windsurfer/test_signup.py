@@ -95,6 +95,18 @@ class SignupTest(unittest.TestCase):
         self.assertIn('may pass on my name', self.waiver['text'])
         self.assertIn('Clauses 7 and 8', self.waiver['text'])
 
+    def test_other_notes(self):
+        st, res = self.post(self.adult(other_notes='With my friend Jo Bloggs'))
+        self.assertEqual(st, 200, res)
+        r = self.row(res['id'])
+        self.assertEqual(r['other_notes'], 'With my friend Jo Bloggs')
+        self.assertEqual(sc.record_hash(r), r['record_sha256'])
+        self.assertIn('Jo Bloggs', sc.build_notification(r, self.cfg).get_content())
+        st, res = self.post(self.adult(email='b@example.com'))
+        r = self.row(res['id'])
+        self.assertEqual(r['other_notes'], '')
+        self.assertEqual(sc.record_hash(r), r['record_sha256'])
+
     def test_adult_ok(self):
         st, res = self.post(self.adult())
         self.assertEqual(st, 200, res)

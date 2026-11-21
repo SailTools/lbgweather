@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS signups (
     height_cm REAL NOT NULL,
     sailing_notes TEXT NOT NULL,
     windsurf_notes TEXT NOT NULL,
+    other_notes TEXT NOT NULL DEFAULT '',
     emergency_name TEXT NOT NULL,
     emergency_relationship TEXT NOT NULL,
     emergency_phone TEXT NOT NULL,
@@ -73,7 +74,7 @@ CREATE TABLE IF NOT EXISTS events (
     note TEXT NOT NULL
 );
 """
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # fields covered by record_sha256, in a fixed order
 RECORD_FIELDS = [
@@ -131,6 +132,8 @@ def init_db(db):
     cols = {r['name'] for r in db.execute('PRAGMA table_info(signups)')}
     if 'request_sha256' not in cols:  # v1 -> v2
         db.execute('ALTER TABLE signups ADD COLUMN request_sha256 TEXT')
+    if 'other_notes' not in cols:  # v2 -> v3
+        db.execute("ALTER TABLE signups ADD COLUMN other_notes TEXT NOT NULL DEFAULT ''")
     db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
     for path in sorted(glob.glob(os.path.join(WAIVER_DIR, 'v*.txt'))):
         version = os.path.basename(path)[:-4]
@@ -153,7 +156,11 @@ def current_waiver(db):
 
 
 def record_hash(rec):
-    canon = json.dumps({k: rec[k] for k in RECORD_FIELDS}, sort_keys=True,
+    d = {k: rec[k] for k in RECORD_FIELDS}
+    # added in schema v3; only hashed when set so older records still verify
+    if rec['other_notes']:
+        d['other_notes'] = rec['other_notes']
+    canon = json.dumps(d, sort_keys=True,
                        ensure_ascii=False, separators=(',', ':'))
     return hashlib.sha256(canon.encode('utf-8')).hexdigest()
 
@@ -175,6 +182,7 @@ def signed_record_text(rec, waiver_text, full=True):
         f"  Height:     {rec['height_cm']:g} cm" if full else None,
         f"  Sailing:    {rec['sailing_notes']}",
         f"  Windsurfing: {rec['windsurf_notes']}",
+        f"  Other notes: {rec['other_notes']}" if rec['other_notes'] else None,
         '',
         'EMERGENCY CONTACT',
         f"  {rec['emergency_name']} ({rec['emergency_relationship']})"
@@ -247,6 +255,7 @@ def build_notification(rec, cfg):
         f"Age:         {rec['age']}{' - MINOR, guardian ' + rec['guardian_name'] if rec['is_minor'] else ''}\n"
         f"Sailing:     {rec['sailing_notes'][:200]}\n"
         f"Windsurfing: {rec['windsurf_notes'][:200]}\n"
+        + (f"Other notes: {rec['other_notes'][:300]}\n" if rec['other_notes'] else '')
         + (f"Possible duplicate of #{rec['duplicate_of']}\n" if rec['duplicate_of'] else '')
         + "\nFull details: ssh root@lbgweather wsignup-admin show "
         f"{rec['id']}\n"
