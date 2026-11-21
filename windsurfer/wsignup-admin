@@ -1,0 +1,3 @@
+#!/bin/sh
+# run the sign-up admin tool as the service user (run as root)
+exec runuser -u wsignup -- /usr/bin/python3 /opt/windsurfing-signup/signup_admin.py "$@"

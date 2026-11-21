@@ -1,0 +1,14 @@
+[Unit]
+Description=Windsurfing sign-up: send queued emails, daily backup
+
+[Service]
+Type=oneshot
+User=wsignup
+Group=wsignup
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/windsurfing-signup/signup_admin.py maintenance
+# no NoNewPrivileges (or options implying it): postfix's sendmail needs setgid postdrop
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+TimeoutStartSec=300

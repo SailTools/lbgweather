@@ -1,0 +1,36 @@
+[Unit]
+Description=Windsurfing lesson sign-up API (loopback, behind Apache)
+After=network.target
+
+[Service]
+Type=simple
+User=wsignup
+Group=wsignup
+StateDirectory=windsurfing-signup
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/windsurfing-signup/signup_server.py --host 127.0.0.1 --port 8791
+Restart=always
+RestartSec=5
+
+# public-facing handler of personal data: keep it boxed in
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+MemoryMax=128M
+TasksMax=32
+LimitNOFILE=256
+
+[Install]
+WantedBy=multi-user.target
