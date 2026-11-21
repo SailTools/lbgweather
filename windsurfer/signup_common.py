@@ -76,12 +76,12 @@ CREATE TABLE IF NOT EXISTS events (
 """
 SCHEMA_VERSION = 3
 
-# Columns added after the original schema, applied in order to existing
-# databases. To add a field: append it here, and if it's participant data add it
-# to EXTRA_FIELDS too; never edit or reorder existing entries.
+# Columns added after the original schema: (schema version, column, type).
+# To add a field: bump SCHEMA_VERSION, append here with the new version, and if
+# it's participant data add it to EXTRA_FIELDS; never edit existing entries.
 ADDED_COLUMNS = [
-    ('request_sha256', 'TEXT'),
-    ('other_notes', "TEXT NOT NULL DEFAULT ''"),
+    (2, 'request_sha256', 'TEXT'),
+    (3, 'other_notes', "TEXT NOT NULL DEFAULT ''"),
 ]
 
 # Optional participant fields added later: (column, label). Shown in emails and
@@ -89,6 +89,12 @@ ADDED_COLUMNS = [
 EXTRA_FIELDS = [
     ('other_notes', 'Other notes'),
 ]
+
+assert ADDED_COLUMNS[-1][0] == SCHEMA_VERSION, 'bump SCHEMA_VERSION with ADDED_COLUMNS'
+# older rows get the column default, which must be empty to keep their hash
+for _k, _ in EXTRA_FIELDS:
+    _ddl = next(d for _v, c, d in ADDED_COLUMNS if c == _k)
+    assert 'DEFAULT' not in _ddl.upper() or "DEFAULT ''" in _ddl, f'{_k} needs an empty default'
 
 # fields covered by record_sha256; frozen, new fields go in EXTRA_FIELDS
 RECORD_FIELDS = [
@@ -139,15 +145,33 @@ def connect(db_path):
 
 def init_db(db):
     """Create the schema and load waiver versions; signed waiver text is immutable."""
-    ver = db.execute('PRAGMA user_version').fetchone()[0]
-    if ver > SCHEMA_VERSION:
-        raise RuntimeError(f'database schema {ver} is newer than this code')
+    if db.execute('PRAGMA user_version').fetchone()[0] > SCHEMA_VERSION:
+        raise RuntimeError('database schema is newer than this code')
     db.executescript(SCHEMA)
-    cols = {r['name'] for r in db.execute('PRAGMA table_info(signups)')}
-    for col, ddl in ADDED_COLUMNS:
-        if col not in cols:
-            db.execute(f'ALTER TABLE signups ADD COLUMN {col} {ddl}')
-    db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+    # the server and the maintenance timer may both get here after an upgrade
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        ver = db.execute('PRAGMA user_version').fetchone()[0]
+        if ver > SCHEMA_VERSION:
+            raise RuntimeError(f'database schema {ver} is newer than this code')
+        info = db.execute('PRAGMA table_info(signups)').fetchall()
+        cols = {r['name'] for r in info}
+        for _v, col, ddl in ADDED_COLUMNS:
+            if col not in cols:
+                db.execute(f'ALTER TABLE signups ADD COLUMN {col} {ddl}')
+        # a required column this code doesn't fill (e.g. one since removed
+        # from the schema) would make every insert fail
+        known = set(RECORD_FIELDS) | {'id', 'record_sha256'}
+        stray = [r['name'] for r in info if r['notnull'] and r['dflt_value'] is None
+                 and r['name'] not in known]
+        if stray:
+            raise RuntimeError(f'signups has unknown required columns {stray}; '
+                               'migrate the database by hand')
+        db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+        db.execute('COMMIT')
+    except BaseException:
+        db.execute('ROLLBACK')
+        raise
     for path in sorted(glob.glob(os.path.join(WAIVER_DIR, 'v*.txt'))):
         version = os.path.basename(path)[:-4]
         with open(path, encoding='utf-8') as f:
@@ -171,6 +195,8 @@ def current_waiver(db):
 def record_hash(rec):
     d = {k: rec[k] for k in RECORD_FIELDS}
     d.update((k, rec[k]) for k, _ in EXTRA_FIELDS if rec[k] not in (None, ''))
+    # sqlite reads booleans back as 0/1
+    d = {k: int(v) if isinstance(v, bool) else v for k, v in d.items()}
     canon = json.dumps(d, sort_keys=True,
                        ensure_ascii=False, separators=(',', ':'))
     return hashlib.sha256(canon.encode('utf-8')).hexdigest()

@@ -161,10 +161,22 @@ class SignupTest(unittest.TestCase):
         db.execute('PRAGMA user_version=1')
         sc.init_db(db)
         cols = {r['name'] for r in db.execute('PRAGMA table_info(signups)')}
-        for col, _ in sc.ADDED_COLUMNS:
+        for _v, col, _ in sc.ADDED_COLUMNS:
             self.assertIn(col, cols)
         self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], sc.SCHEMA_VERSION)
         sc.init_db(db)  # idempotent
+
+    def test_legacy_required_column_refused(self):
+        # the first schema had a required windsurf_level, since removed
+        path = os.path.join(self.tmp.name, 'legacy.db')
+        db = sc.connect(path)
+        db.executescript(sc.SCHEMA.replace('windsurf_notes TEXT NOT NULL,',
+                                           'windsurf_notes TEXT NOT NULL,\n    windsurf_level TEXT NOT NULL,'))
+        db.execute('PRAGMA user_version=1')
+        with self.assertRaisesRegex(RuntimeError, 'windsurf_level'):
+            sc.init_db(db)
+        self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 1)
+        self.assertFalse(db.in_transaction)
 
     def test_adult_ok(self):
         st, res = self.post(self.adult())
