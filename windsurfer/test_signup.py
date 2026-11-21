@@ -220,11 +220,26 @@ class SignupTest(unittest.TestCase):
                  ('email', 'a@b.com\nBcc: x@y.z'), ('phone', '123'), ('phone', 'abc12345678'),
                  ('age', 4), ('age', 12.5), ('age', 'ten'), ('age', True),
                  ('weight_kg', 500), ('height_cm', None), ('sailing_notes', ''),
-                 ('windsurf_notes', 'x' * 1001), ('windsurf_notes', ''), ('emergency_phone', ''),
+                 ('windsurf_notes', 'x' * 1001), ('windsurf_notes', ''), ('emergency_phone', '12'),
                  ('name', 'Alex‮Example'), ('name', 'Alex\nExample')]
         for f, v in cases:
             st, res = self.post(self.adult(**{f: v}))
             self.assertEqual((st, res.get('field')), (400, f), (f, v, res))
+
+    def test_emergency_contact_optional(self):
+        st, res = self.post(self.adult(email='e1@example.com', emergency_name='',
+                                       emergency_relationship='', emergency_phone=''))
+        self.assertEqual(st, 200, res)
+        r = self.row(res['id'])
+        self.assertEqual(sc.record_hash(r), r['record_sha256'])
+        self.assertIn('(none given)', sc.signed_record_text(r, self.waiver['text']))
+        st, res = self.post(self.adult(email='e2@example.com', emergency_relationship=''))
+        self.assertEqual(st, 200, res)
+        for kw, field in [(dict(emergency_phone=''), 'emergency_phone'),
+                          (dict(emergency_name=''), 'emergency_name'),
+                          (dict(emergency_name='', emergency_phone=''), 'emergency_name')]:
+            st, res = self.post(self.adult(email='e3@example.com', **kw))
+            self.assertEqual((st, res.get('field')), (400, field), kw)
 
     def test_old_waiver_rejected(self):
         st, res = self.post(self.adult(waiver_sha256='0' * 64))

@@ -222,8 +222,10 @@ def signed_record_text(rec, waiver_text, full=True):
     ] + [f"  {label}: {rec[k]}" for k, label in EXTRA_FIELDS if rec[k] not in (None, '')] + [
         '',
         'EMERGENCY CONTACT',
-        f"  {rec['emergency_name']} ({rec['emergency_relationship']})"
-        + (f", {rec['emergency_phone']}" if full else ''),
+        (f"  {rec['emergency_name']}"
+         + (f" ({rec['emergency_relationship']})" if rec['emergency_relationship'] else '')
+         + (f", {rec['emergency_phone']}" if full else '')) if rec['emergency_name'] else
+        '  (none given)',
     ]
     if rec['is_minor']:
         lines += [

@@ -192,20 +192,21 @@
         </fieldset>
 
         <fieldset>
-            <legend>Emergency contact</legend>
-            <p class="hint">Someone we can call in an emergency, who won't be on the water with you.</p>
+            <legend>Emergency contact <span class="hint">(optional)</span></legend>
+            <p class="hint">Someone we can call in an emergency, who won't be on the water with you.
+               If you give a name, please give their phone number too.</p>
             <div class="row">
                 <div>
                     <label for="emergency_name">Name</label>
-                    <input type="text" id="emergency_name" name="emergency_name" maxlength="100" required>
+                    <input type="text" id="emergency_name" name="emergency_name" maxlength="100">
                 </div>
                 <div>
                     <label for="emergency_relationship">Relationship</label>
-                    <input type="text" id="emergency_relationship" name="emergency_relationship" maxlength="50" required>
+                    <input type="text" id="emergency_relationship" name="emergency_relationship" maxlength="50">
                 </div>
             </div>
             <label for="emergency_phone">Phone</label>
-            <input type="tel" id="emergency_phone" name="emergency_phone" maxlength="30" required>
+            <input type="tel" id="emergency_phone" name="emergency_phone" maxlength="30">
         </fieldset>
 
         <fieldset id="guardian" hidden>

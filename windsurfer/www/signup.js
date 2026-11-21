@@ -134,8 +134,7 @@
     // quick client-side checks; the server re-validates everything
     function precheck() {
         const required = ['name', 'email', 'phone', 'age', 'weight_kg', 'height_cm',
-                          'sailing_notes', 'windsurf_notes', 'emergency_name',
-                          'emergency_relationship', 'emergency_phone'];
+                          'sailing_notes', 'windsurf_notes'];
         if (isMinor()) required.push('guardian_name', 'guardian_relationship', 'guardian_phone', 'guardian_email');
         for (const id of required) {
             if (!$(id).value.trim()) {

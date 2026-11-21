@@ -80,8 +80,10 @@ def clean_email(v, field, label):
     return v
 
 
-def clean_phone(v, field, label):
-    v = clean_text(v, field, label, max_len=30)
+def clean_phone(v, field, label, required=True):
+    v = clean_text(v, field, label, max_len=30, required=required)
+    if not v:
+        return ''
     if not re.fullmatch(r'\+?[0-9 ()-]+', v):
         raise ValidationError(field, f'{label} may only contain digits, spaces, +, ( ) and -')
     digits = re.sub(r'\D', '', v)
@@ -149,13 +151,20 @@ def validate(data, waiver):
                                      'Previous windsurfing experience', max_len=1000)
     r['other_notes'] = clean_text(data.get('other_notes'), 'other_notes',
                                   'Other notes', max_len=1000, required=False)
+    # emergency contact is optional, but a name is no use without a number
     r['emergency_name'] = clean_text(data.get('emergency_name'), 'emergency_name',
-                                     'Emergency contact name', min_len=2)
+                                     'Emergency contact name', min_len=2, required=False)
     r['emergency_relationship'] = clean_text(data.get('emergency_relationship'),
                                              'emergency_relationship',
-                                             'Emergency contact relationship', max_len=50)
+                                             'Emergency contact relationship', max_len=50,
+                                             required=False)
     r['emergency_phone'] = clean_phone(data.get('emergency_phone'), 'emergency_phone',
-                                       'Emergency contact phone')
+                                       'Emergency contact phone', required=False)
+    if r['emergency_name'] and not r['emergency_phone']:
+        raise ValidationError('emergency_phone', 'Please give a phone number for your '
+                              'emergency contact, or leave the name blank')
+    if (r['emergency_phone'] or r['emergency_relationship']) and not r['emergency_name']:
+        raise ValidationError('emergency_name', 'Please give your emergency contact\'s name')
 
     r['is_minor'] = 1 if r['age'] < 18 else 0
     if r['is_minor']:
@@ -534,8 +543,9 @@ class AdminHandler(Handler):
                 f'<td class="t">{e(r["sailing_notes"])}</td>',
                 f'<td class="t">{e(r["windsurf_notes"])}</td>',
             ] + [f'<td class="t">{e(r[k] if r[k] is not None else "")}</td>' for k, _ in extra] + [
-                f'<td>{e(r["emergency_name"])} ({e(r["emergency_relationship"])})<br>'
-                f'{e(r["emergency_phone"])}</td>',
+                (f'<td>{e(r["emergency_name"])}'
+                 + (f' ({e(r["emergency_relationship"])})' if r['emergency_relationship'] else '')
+                 + f'<br>{e(r["emergency_phone"])}</td>' if r['emergency_name'] else '<td></td>'),
                 f'<td>{guardian}</td>',
                 f'<td>{e(status.get(r["id"], "new"))}</td>',
                 f'<td>{e(mail)}</td>',
