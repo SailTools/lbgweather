@@ -5,6 +5,9 @@ GET  /api/waiver  current waiver version, text and hash
 GET  /api/health  "ok"
 POST /api/signup  JSON sign-up with typed signature
 
+With --admin-socket, a read-only admin view is served on a second socket
+(Apache puts it behind a password): GET /admin/, /admin/ID, /admin/signups.csv
+
 Emails are only queued in the database; signup_admin.py sends them.
 """
 
@@ -12,6 +15,7 @@ import argparse
 import collections
 import grp
 import hashlib
+import html
 import ipaddress
 import json
 import math
@@ -20,6 +24,7 @@ import re
 import secrets
 import socket
 import socketserver
+import sqlite3
 import sys
 import threading
 import time
@@ -250,8 +255,8 @@ class SignupServerMixin:
 
 class Server(SignupServerMixin, ThreadingHTTPServer):
     """TCP server, used for development and tests."""
-    def __init__(self, addr, cfg):
-        ThreadingHTTPServer.__init__(self, addr, Handler)
+    def __init__(self, addr, cfg, handler=None):
+        ThreadingHTTPServer.__init__(self, addr, handler or Handler)
         self.setup_state(cfg)
 
 
@@ -259,12 +264,12 @@ class UnixServer(SignupServerMixin, socketserver.ThreadingUnixStreamServer):
     """Production server: a Unix socket that only Apache's group can connect to."""
     trust_xff = True
 
-    def __init__(self, path, cfg, group=None):
+    def __init__(self, path, cfg, group=None, handler=None):
         if os.path.exists(path):
             os.unlink(path)
         old = os.umask(0o117)
         try:
-            socketserver.ThreadingUnixStreamServer.__init__(self, path, Handler)
+            socketserver.ThreadingUnixStreamServer.__init__(self, path, handler or Handler)
         finally:
             os.umask(old)
         if group:
@@ -436,15 +441,145 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(200, {'ok': True, 'receipt': rec['receipt'], 'id': sid})
 
 
+ADMIN_CSS = """
+body{font-family:system-ui,sans-serif;margin:1em;color:#222}
+table{border-collapse:collapse;font-size:14px}
+th,td{border:1px solid #ccc;padding:4px 6px;text-align:left;vertical-align:top}
+th{background:#eef3f8;position:sticky;top:0}
+tr:nth-child(even){background:#fafafa}
+td.n{text-align:right;white-space:nowrap}
+td.t{max-width:22em;white-space:pre-wrap}
+pre{white-space:pre-wrap;max-width:60em}
+.minor{color:#b00;font-weight:bold}
+"""
+
+
+class AdminHandler(Handler):
+    """Read-only admin view. Only reachable via the admin socket, which Apache
+    puts behind a password; the public socket never routes here."""
+
+    def send_page(self, status, body, ctype='text/html; charset=utf-8', extra=()):
+        data = body.encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Robots-Tag', 'noindex')
+        self.send_header('Connection', 'close')
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+        self.close_connection = True
+        self.log_result(status)
+
+    def page(self, title, content):
+        return (f'<!DOCTYPE html><html><head><meta charset="utf-8">'
+                f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+                f'<title>{html.escape(title)}</title><style>{ADMIN_CSS}</style></head>'
+                f'<body>{content}</body></html>')
+
+    def do_GET(self):
+        path = self.path.split('?')[0]
+        try:
+            with self.server.db_lock:
+                if path == '/admin/':
+                    return self.send_page(200, self.list_page())
+                if path == '/admin/signups.csv':
+                    stamp = time.strftime('%Y%m%d')
+                    return self.send_page(200, sc.signups_csv(self.server.db),
+                                          'text/csv; charset=utf-8',
+                                          [('Content-Disposition',
+                                            f'attachment; filename="signups-{stamp}.csv"')])
+                m = re.fullmatch(r'/admin/(\d{1,9})', path)
+                if m:
+                    body = self.detail_page(int(m.group(1)))
+                    if body:
+                        return self.send_page(200, body)
+        except sqlite3.Error:
+            return self.send_page(500, self.page('Error', '<p>Database error</p>'))
+        self.send_page(404, self.page('Not found', '<p>Not found. <a href="/windsurfing/admin/">Sign-ups</a></p>'))
+
+    def do_POST(self):
+        self.send_page(405, self.page('Not allowed', '<p>Read only</p>'))
+
+    def list_page(self):
+        db = self.server.db
+        rows = db.execute('SELECT * FROM signups ORDER BY id DESC').fetchall()
+        status = sc.latest_status(db)
+        e = lambda v: html.escape(str(v))
+        extra = sc.EXTRA_FIELDS
+        head = ['#', 'Submitted', 'Name', 'Age', 'Kg', 'Cm', 'Phone', 'Email',
+                'Sailing', 'Windsurfing'] + [label for _, label in extra] + \
+               ['Emergency contact', 'Guardian', 'Status', 'Emails']
+        out = [f'<h1>Windsurfing sign-ups ({len(rows)})</h1>',
+               '<p><a href="signups.csv">Download CSV</a></p><table><tr>',
+               ''.join(f'<th>{e(h)}</th>' for h in head), '</tr>']
+        for r in rows:
+            guardian = (f'<span class="minor">MINOR</span> {e(r["guardian_name"])} '
+                        f'({e(r["guardian_relationship"])})<br>{e(r["guardian_phone"])}<br>'
+                        f'{e(r["guardian_email"])}') if r['is_minor'] else ''
+            mail = ('sent' if r['confirm_sent_utc'] and r['notify_sent_utc']
+                    else f'pending ({r["mail_attempts"]} tries)')
+            dup = f'<br>dup of #{r["duplicate_of"]}' if r['duplicate_of'] else ''
+            cells = [
+                f'<td class="n"><a href="{r["id"]}">{r["id"]}</a></td>',
+                f'<td class="n">{e(sc.local_time(r["created_utc"])[4:20])}</td>',
+                f'<td>{e(r["name"])}{dup}</td>',
+                f'<td class="n">{r["age"]}</td>',
+                f'<td class="n">{r["weight_kg"]:g}</td>',
+                f'<td class="n">{r["height_cm"]:g}</td>',
+                f'<td class="n">{e(r["phone"])}</td>',
+                f'<td>{e(r["email"])}</td>',
+                f'<td class="t">{e(r["sailing_notes"])}</td>',
+                f'<td class="t">{e(r["windsurf_notes"])}</td>',
+            ] + [f'<td class="t">{e(r[k] if r[k] is not None else "")}</td>' for k, _ in extra] + [
+                f'<td>{e(r["emergency_name"])} ({e(r["emergency_relationship"])})<br>'
+                f'{e(r["emergency_phone"])}</td>',
+                f'<td>{guardian}</td>',
+                f'<td>{e(status.get(r["id"], "new"))}</td>',
+                f'<td>{e(mail)}</td>',
+            ]
+            out.append('<tr>' + ''.join(cells) + '</tr>')
+        out.append('</table>')
+        return self.page('Windsurfing sign-ups', ''.join(out))
+
+    def detail_page(self, sid):
+        db = self.server.db
+        r = db.execute('SELECT * FROM signups WHERE id=?', (sid,)).fetchone()
+        if not r:
+            return None
+        text = db.execute('SELECT text FROM waivers WHERE version=?',
+                          (r['waiver_version'],)).fetchone()['text']
+        ok = sc.record_hash(r) == r['record_sha256']
+        events = ''.join(f'<li>{html.escape(sc.local_time(ev["created_utc"]))}: '
+                         f'{html.escape(ev["action"])} {html.escape(ev["note"])}</li>'
+                         for ev in db.execute('SELECT * FROM events WHERE signup_id=? '
+                                              'ORDER BY id', (sid,)))
+        return self.page(f'Sign-up #{sid}', ''.join([
+            '<p><a href="./">&larr; All sign-ups</a></p>',
+            f'<h1>Sign-up #{sid}: {html.escape(r["name"])}</h1>',
+            f'<p>Consistency check: <b>{"OK" if ok else "FAILED - record changed after signing"}</b>'
+            f'<br>User agent: {html.escape(r["user_agent"])}</p>',
+            f'<ul>{events}</ul>' if events else '',
+            f'<pre>{html.escape(sc.signed_record_text(r, text))}</pre>',
+        ]))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--host', default='127.0.0.1')
     ap.add_argument('--port', type=int, default=8791)
     ap.add_argument('--socket', help='listen on this Unix socket instead of TCP')
     ap.add_argument('--socket-group', help='group allowed to connect to the socket')
+    ap.add_argument('--admin-socket', help='also serve the read-only admin view here')
     ap.add_argument('--config')
     args = ap.parse_args()
     cfg = sc.load_config(args.config)
+    if args.admin_socket:
+        adm = UnixServer(args.admin_socket, cfg, args.socket_group, AdminHandler)
+        threading.Thread(target=adm.serve_forever, daemon=True).start()
+        print(f'admin view on {args.admin_socket}', flush=True)
     if args.socket:
         srv = UnixServer(args.socket, cfg, args.socket_group)
         where = args.socket

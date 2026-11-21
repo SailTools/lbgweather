@@ -14,7 +14,8 @@ RuntimeDirectoryMode=0755
 SupplementaryGroups=wsignup-sock
 UMask=0077
 ExecStart=/usr/bin/python3 /opt/windsurfing-signup/signup_server.py \
-    --socket /run/windsurfing-signup/signup.sock --socket-group wsignup-sock
+    --socket /run/windsurfing-signup/signup.sock --socket-group wsignup-sock \
+    --admin-socket /run/windsurfing-signup/admin.sock
 Restart=always
 RestartSec=5
 

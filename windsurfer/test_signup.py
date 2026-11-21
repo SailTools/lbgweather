@@ -37,6 +37,8 @@ class SignupTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        if hasattr(cls, 'adm'):
+            cls.adm.shutdown()
         cls.tmp.cleanup()
 
     def setUp(self):
@@ -106,6 +108,41 @@ class SignupTest(unittest.TestCase):
         r = self.row(res['id'])
         self.assertEqual(r['other_notes'], '')
         self.assertEqual(sc.record_hash(r), r['record_sha256'])
+
+    def admin_get(self, path):
+        if not hasattr(type(self), 'adm'):
+            type(self).adm = ss.Server(('127.0.0.1', 0), self.cfg, ss.AdminHandler)
+            threading.Thread(target=self.adm.serve_forever, daemon=True).start()
+        c = http.client.HTTPConnection('127.0.0.1', self.adm.server_address[1], timeout=5)
+        c.request('GET', path)
+        r = c.getresponse()
+        return r.status, r.getheader('Content-Type'), r.read().decode()
+
+    def test_admin_view(self):
+        st, res = self.post(self.adult(name='Bob <script>x</script> Smith',
+                                       signer_name='Bob <script>x</script> Smith',
+                                       email='bob@example.com', other_notes='with Jo'))
+        self.assertEqual(st, 200, res)
+        st, ct, body = self.admin_get('/admin/')
+        self.assertEqual(st, 200)
+        self.assertIn('Bob &lt;script&gt;x&lt;/script&gt; Smith', body)
+        self.assertNotIn('<script>', body)
+        self.assertIn('with Jo', body)
+        self.assertIn('0412 345 678', body)
+        st, ct, body = self.admin_get(f"/admin/{res['id']}")
+        self.assertEqual(st, 200)
+        self.assertIn('Consistency check: <b>OK', body)
+        self.assertIn('WAIVER', body)
+        st, ct, body = self.admin_get('/admin/signups.csv')
+        self.assertEqual((st, ct.split(';')[0]), (200, 'text/csv'))
+        self.assertIn('bob@example.com', body)
+        for bad in ('/admin/999999', '/admin/x', '/api/waiver', '/admin'):
+            self.assertEqual(self.admin_get(bad)[0], 404, bad)
+
+    def test_public_has_no_admin(self):
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        c.request('GET', '/admin/')
+        self.assertEqual(c.getresponse().status, 404)
 
     def test_extra_field_hash_back_compat(self):
         # a record from before an extra field existed hashes the same as one
