@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Learn to Windsurf - Lake Burley Griffin</title>
+<link rel="icon" href="/favicon.ico">
+<style>
+    * { box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+           margin: 0; background: #f0f4f8; color: #2c3e50; line-height: 1.5; }
+    main { max-width: 760px; margin: 0 auto; padding: 16px; }
+    header { max-width: 760px; margin: 16px auto 0; padding: 0 16px; }
+    .hero { position: relative; border-radius: 10px; overflow: hidden;
+            box-shadow: 0 1px 4px rgba(0,0,0,.15); }
+    .hero img { display: block; width: 100%; height: auto; aspect-ratio: 1086 / 724; }
+    .hero div { position: absolute; left: 0; right: 0; bottom: 0; padding: 40px 20px 14px;
+                background: linear-gradient(transparent, rgba(0,0,0,.6)); color: #fff; }
+    header h1 { margin: 0 0 2px; font-size: 2em; text-shadow: 0 1px 3px rgba(0,0,0,.5); }
+    header p { margin: 0; text-shadow: 0 1px 3px rgba(0,0,0,.5); }
+    .clubs { display: flex; flex-direction: column; gap: 10px; margin: 12px 0 4px; }
+    .clubs a { display: block; border-radius: 8px; overflow: hidden; }
+    .clubs img { display: block; width: 100%; height: auto; }
+    @media (max-width: 500px) { header h1 { font-size: 1.5em; } .hero div { padding: 30px 14px 10px; } }
+    section { background: #fff; border-radius: 10px; box-shadow: 0 1px 4px rgba(0,0,0,.08);
+              padding: 18px 20px; margin: 16px 0; }
+    h2 { margin: 0 0 10px; font-size: 1.25em; color: #1a5276; }
+    a { color: #2874a6; }
+    ul { padding-left: 1.2em; margin: 6px 0; }
+    li { margin: 3px 0; }
+    .note { background: #eaf2f8; border-left: 4px solid #2874a6; padding: 8px 12px;
+            border-radius: 4px; margin: 10px 0; }
+    .warn { background: #fdf2e9; border-left: 4px solid #e67e22; padding: 10px 12px;
+            border-radius: 4px; margin: 10px 0; font-weight: 600; }
+    fieldset { border: 1px solid #d5dde5; border-radius: 8px; margin: 14px 0; padding: 10px 14px 14px; }
+    legend { font-weight: 600; padding: 0 6px; color: #1a5276; }
+    label { display: block; margin: 10px 0 3px; font-weight: 500; }
+    .hint { font-weight: normal; color: #7f8c8d; font-size: .9em; }
+    input[type=text], input[type=email], input[type=tel], input[type=number], select, textarea {
+        width: 100%; padding: 9px 10px; border: 1px solid #b8c4ce; border-radius: 6px;
+        font: inherit; background: #fff; }
+    textarea { min-height: 60px; resize: vertical; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; }
+    .row > div { flex: 1 1 160px; }
+    .check { display: flex; gap: 10px; align-items: flex-start; margin: 12px 0; font-weight: normal; }
+    .check input { margin-top: 4px; width: 20px; height: 20px; flex: none; }
+    .invalid { border-color: #e74c3c !important; background: #fdedec !important; }
+    .field-error { color: #c0392b; font-size: .9em; margin-top: 3px; }
+    #waiverBox { max-height: 340px; overflow-y: auto; border: 1px solid #d5dde5; border-radius: 6px;
+                 padding: 4px 14px; background: #fbfcfd; font-size: .92em; }
+    #waiverBox h3 { font-size: 1.05em; margin: 10px 0 6px; }
+    #waiverBox h4 { margin: 12px 0 4px; font-size: .98em; }
+    #waiverBox p { margin: 6px 0; }
+    #waiverBox p.sub { margin-left: 2em; }
+    .sig { font-family: 'Brush Script MT', 'Segoe Script', cursive; font-size: 1.4em; }
+    button[type=submit] { background: #1a5276; color: #fff; border: 0; border-radius: 8px;
+                          padding: 12px 28px; font-size: 1.1em; cursor: pointer; margin-top: 8px; }
+    button[type=submit]:disabled { background: #95a5a6; cursor: default; }
+    #formError { color: #c0392b; font-weight: 600; margin-top: 10px; }
+    #done { display: none; }
+    .hp { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }
+    footer { text-align: center; color: #7f8c8d; font-size: .85em; padding: 10px 0 30px; }
+</style>
+</head>
+<body>
+<header>
+    <div class="hero">
+        <img src="windsurfing_canberra.jpg" width="1086" height="724"
+             alt="Windsurfer planing on Lake Burley Griffin with Black Mountain Tower behind">
+        <div>
+            <h1>Learn to Windsurf</h1>
+            <p>Free beginner lessons on Lake Burley Griffin, Canberra</p>
+        </div>
+    </div>
+</header>
+<main>
+
+<section>
+    <div class="clubs">
+        <a href="https://www.revolutionise.com.au/ymcacanberrasailingc/" target="_blank" rel="noopener">
+            <img src="ymca_sailing_club.jpg" width="651" height="133" alt="YMCA of Canberra Sailing Club"></a>
+        <a href="https://anu-sport.com.au/clubs/sailing" target="_blank" rel="noopener">
+            <img src="anu_sailing_club.png" width="1326" height="172" alt="ANU Sailing Club"></a>
+    </div>
+    <p>With thanks to <a href="https://www.revolutionise.com.au/ymcacanberrasailingc/" target="_blank" rel="noopener">YMCA of Canberra Sailing Club</a>
+       and the <a href="https://anu-sport.com.au/clubs/sailing"
+       target="_blank" rel="noopener">ANU Sailing Club</a> for the use
+       of club windsurfing equipment.</p>
+</section>
+
+<section>
+    <h2>About the lessons</h2>
+    <p>Free introductory windsurfing lessons run by a volunteer instructor under the auspices of the
+       <a href="https://www.revolutionise.com.au/ymcacanberrasailingc/" target="_blank" rel="noopener">YMCA of Canberra Sailing Club</a>. No experience needed.</p>
+    <p>Sign up below and we'll contact you about lesson times. Lessons depend on the weather;
+       check conditions at <a href="/">lbgweather.au</a>.</p>
+    <div class="warn">Participants must be competent swimmers who can swim 50&nbsp;m unaided.
+       Under 18s: a parent or legal guardian must sign the waiver and must be present at
+       every lesson.</div>
+</section>
+
+<section>
+    <h2>What to bring</h2>
+    <ul>
+      <li>All windsurfing equipment will be supplied</li>
+        <li><strong>Water shoes</strong> &mdash; are recommended. The
+            lake floor can be a bit rocky.</li>
+        <li>Suitable clothing - you will get wet!</li>
+    </ul>
+    <p class="note">A buoyancy vest (PFD) must be worn on the water at
+    all times. We will supply one of the YMCA or ANUSC PFDs.</p>
+</section>
+
+<section>
+    <h2>Learn before you come</h2>
+    <p>This video series shows the basics we'll be practising:</p>
+    <ul id="videos">
+        <li class="hint">Videos coming soon.</li>
+    </ul>
+</section>
+
+<section id="signup">
+    <h2>Sign up</h2>
+    <noscript><p class="warn">The sign-up form needs JavaScript enabled.</p></noscript>
+    <form id="form" novalidate>
+        <fieldset>
+            <legend>Participant</legend>
+            <label for="name">Full name</label>
+            <input type="text" id="name" name="name" autocomplete="name" maxlength="100" required>
+            <div class="row">
+                <div>
+                    <label for="email">Email</label>
+                    <input type="email" id="email" name="email" autocomplete="email" maxlength="254" required>
+                </div>
+                <div>
+                    <label for="phone">Phone</label>
+                    <input type="tel" id="phone" name="phone" autocomplete="tel" maxlength="30" required>
+                </div>
+            </div>
+            <div class="row">
+                <div>
+                    <label for="age">Age</label>
+                    <input type="number" id="age" name="age" min="5" max="99" step="1" inputmode="numeric" required>
+                </div>
+                <div>
+                    <label for="weight_kg">Weight <span class="hint">(kg)</span></label>
+                    <input type="number" id="weight_kg" name="weight_kg" min="15" max="250" step="0.1" inputmode="decimal" required>
+                </div>
+                <div>
+                    <label for="height_cm">Height <span class="hint">(cm)</span></label>
+                    <input type="number" id="height_cm" name="height_cm" min="90" max="230" step="0.1" inputmode="decimal" required>
+                </div>
+            </div>
+            <p class="hint">Weight and height help us pick the right board, sail and buoyancy vest.</p>
+        </fieldset>
+
+        <fieldset>
+            <legend>Experience</legend>
+            <label for="sailing_notes">Previous sailing experience
+                <span class="hint">(e.g. none, a few dinghy sails, Learn to Sail course, race regularly)</span></label>
+            <textarea id="sailing_notes" name="sailing_notes" maxlength="1000" required></textarea>
+            <label for="windsurf_level">Previous windsurfing experience</label>
+            <select id="windsurf_level" name="windsurf_level" required>
+                <option value="">Choose&hellip;</option>
+                <option value="none">Never tried</option>
+                <option value="tried">Tried it once or twice</option>
+                <option value="basic">Can get going and turn around</option>
+                <option value="upwind">Can sail upwind and tack/gybe</option>
+            </select>
+            <label for="windsurf_notes">Details <span class="hint">(optional)</span></label>
+            <textarea id="windsurf_notes" name="windsurf_notes" maxlength="1000"></textarea>
+        </fieldset>
+
+        <fieldset>
+            <legend>Emergency contact</legend>
+            <p class="hint">Someone we can call in an emergency, who won't be on the water with you.</p>
+            <div class="row">
+                <div>
+                    <label for="emergency_name">Name</label>
+                    <input type="text" id="emergency_name" name="emergency_name" maxlength="100" required>
+                </div>
+                <div>
+                    <label for="emergency_relationship">Relationship</label>
+                    <input type="text" id="emergency_relationship" name="emergency_relationship" maxlength="50" required>
+                </div>
+            </div>
+            <label for="emergency_phone">Phone</label>
+            <input type="tel" id="emergency_phone" name="emergency_phone" maxlength="30" required>
+        </fieldset>
+
+        <fieldset id="guardian" hidden>
+            <legend>Parent or legal guardian</legend>
+            <div class="warn">The participant is under 18. A parent or legal guardian must complete
+                this section, sign the waiver below, and be present at every lesson.</div>
+            <div class="row">
+                <div>
+                    <label for="guardian_name">Parent/guardian full name</label>
+                    <input type="text" id="guardian_name" name="guardian_name" autocomplete="name" maxlength="100">
+                </div>
+                <div>
+                    <label for="guardian_relationship">Relationship</label>
+                    <select id="guardian_relationship" name="guardian_relationship">
+                        <option value="">Choose&hellip;</option>
+                        <option>Parent</option>
+                        <option>Legal guardian</option>
+                    </select>
+                </div>
+            </div>
+            <div class="row">
+                <div>
+                    <label for="guardian_phone">Phone</label>
+                    <input type="tel" id="guardian_phone" name="guardian_phone" maxlength="30">
+                </div>
+                <div>
+                    <label for="guardian_email">Email</label>
+                    <input type="email" id="guardian_email" name="guardian_email" maxlength="254">
+                </div>
+            </div>
+            <label class="check"><input type="checkbox" id="guardian_ack" name="guardian_ack">
+                <span>I am the parent or legal guardian of the participant.</span></label>
+            <label class="check"><input type="checkbox" id="guardian_present_ack" name="guardian_present_ack">
+                <span>I will be present at every lesson the participant attends.</span></label>
+        </fieldset>
+
+        <fieldset>
+            <legend>Swimming</legend>
+            <label class="check"><input type="checkbox" id="swim_ack" name="swim_ack">
+                <span id="swimText">I certify that I am a competent swimmer and can swim 50&nbsp;m unaided.</span></label>
+        </fieldset>
+
+        <fieldset>
+            <legend>Waiver</legend>
+            <p class="hint">Please read the waiver. It includes consent to photos and video taken during
+                lessons being used by the YMCA of Canberra (clause 11).</p>
+            <div id="waiverBox" tabindex="0" aria-label="Waiver text"><p>Loading waiver&hellip;</p></div>
+            <label class="check"><input type="checkbox" id="waiver_ack" name="waiver_ack">
+                <span id="waiverAckText">I have read and agree to the waiver above.</span></label>
+            <label for="signer_name" id="signerLabel">Signature: type your full name</label>
+            <input type="text" id="signer_name" name="signer_name" class="sig" maxlength="100" autocomplete="off">
+            <label class="check"><input type="checkbox" id="esign_ack" name="esign_ack">
+                <span>I agree that typing my name above is my electronic signature, that I am signing
+                this waiver on <span id="today"></span>, and that I am happy to receive a copy of it
+                by email.</span></label>
+        </fieldset>
+
+        <div class="hp" aria-hidden="true">
+            <label for="website">Leave this empty</label>
+            <input type="text" id="website" name="website" tabindex="-1" autocomplete="off">
+        </div>
+
+        <button type="submit" id="submit">Sign and submit</button>
+        <div id="formError" role="alert"></div>
+    </form>
+
+    <div id="done" role="status">
+        <h2>Thanks, you're signed up!</h2>
+        <p>Your receipt number is <strong id="receipt"></strong>. A copy of your sign-up and the
+           signed waiver is being emailed to <strong id="doneEmail"></strong> &mdash; check your
+           spam folder if it doesn't arrive within a few minutes.</p>
+        <p>We'll be in touch about lesson times. In the meantime, have a look at the videos above.</p>
+    </div>
+</section>
+
+<section>
+    <h2>Privacy</h2>
+    <p>We collect these details to run the lessons safely, choose suitable equipment and contact you.
+       They are kept on the lbgweather.au server, seen only by the
+       lesson organiser, and may be shared with
+       the YMCA of Canberra. They are
+       not used for anything else. To see, correct or delete your details, reply to your
+       confirmation email.</p>
+</section>
+
+</main>
+<footer><a href="/">lbgweather.au</a></footer>
+<script src="signup.js"></script>
+</body>
+</html>
