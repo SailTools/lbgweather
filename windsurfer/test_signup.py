@@ -107,6 +107,28 @@ class SignupTest(unittest.TestCase):
         self.assertEqual(r['other_notes'], '')
         self.assertEqual(sc.record_hash(r), r['record_sha256'])
 
+    def test_extra_field_hash_back_compat(self):
+        # a record from before an extra field existed hashes the same as one
+        # where the field is present but empty
+        st, res = self.post(self.adult(email='c@example.com'))
+        r = dict(self.row(res['id']))
+        self.assertEqual(sc.record_hash(r), r['record_sha256'])
+        r['other_notes'] = 'edited'
+        self.assertNotEqual(sc.record_hash(r), r['record_sha256'])
+
+    def test_migrate_old_db(self):
+        path = os.path.join(self.tmp.name, 'old.db')
+        db = sc.connect(path)
+        base = sc.SCHEMA
+        db.executescript(base)
+        db.execute('PRAGMA user_version=1')
+        sc.init_db(db)
+        cols = {r['name'] for r in db.execute('PRAGMA table_info(signups)')}
+        for col, _ in sc.ADDED_COLUMNS:
+            self.assertIn(col, cols)
+        self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], sc.SCHEMA_VERSION)
+        sc.init_db(db)  # idempotent
+
     def test_adult_ok(self):
         st, res = self.post(self.adult())
         self.assertEqual(st, 200, res)

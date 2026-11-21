@@ -13,7 +13,6 @@
   maintenance                mail + daily backup (run by the systemd timer)
 """
 
-import csv
 import fcntl
 import glob
 import os
@@ -43,8 +42,7 @@ def cmd_list(db, args):
     where = '' if '--all' in args else \
         "WHERE created_utc > strftime('%Y-%m-%dT%H:%M:%SZ','now','-90 days')"
     rows = db.execute(f'SELECT * FROM signups {where} ORDER BY id').fetchall()
-    last = {r['signup_id']: r['action'] for r in db.execute(
-        'SELECT signup_id, action FROM events ORDER BY id')}
+    last = sc.latest_status(db)
     print(f"{'ID':>4}  {'Submitted':<16} {'Name':<24} {'Age':>3} {'Kg':>4} {'Cm':>4} "
           f"{'Status':<10} Email")
     for r in rows:
@@ -72,20 +70,11 @@ def cmd_show(db, args):
         print(f"Event {sc.local_time(e['created_utc'])}: {e['action']} {e['note']}")
 
 
-def csv_safe(v):
-    # stop spreadsheets treating participant text as a formula
-    if isinstance(v, str) and v[:1] in ('=', '+', '-', '@', '\t', '\r'):
-        return "'" + v
-    return v
+csv_safe = sc.csv_safe
 
 
 def cmd_csv(db, args):
-    rows = db.execute('SELECT * FROM signups ORDER BY id').fetchall()
-    cols = [c for c in rows[0].keys()] if rows else []
-    w = csv.writer(sys.stdout)
-    w.writerow(cols)
-    for r in rows:
-        w.writerow([csv_safe(r[c]) for c in cols])
+    sys.stdout.write(sc.signups_csv(db))
 
 
 def cmd_status(db, args):
