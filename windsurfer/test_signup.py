@@ -288,12 +288,13 @@ class SignupTest(unittest.TestCase):
 
     def test_edited_waiver_refused(self):
         db = sc.connect(self.cfg['db'])
+        orig = db.execute("SELECT sha256 FROM waivers WHERE version='v1'").fetchone()[0]
         db.execute("UPDATE waivers SET sha256='x' WHERE version='v1'")
         try:
             with self.assertRaises(RuntimeError):
                 sc.init_db(db)
         finally:
-            db.execute("UPDATE waivers SET sha256=? WHERE version='v1'", (self.waiver['sha256'],))
+            db.execute("UPDATE waivers SET sha256=? WHERE version='v1'", (orig,))
 
     # --- review fixes ---
 
