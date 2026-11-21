@@ -52,11 +52,15 @@
     }
 
     async function loadWaiver() {
+        waiver = null;  // never submit against a waiver we failed to refresh
         try {
             const r = await fetch(API + 'waiver', { cache: 'no-store' });
             if (!r.ok) throw new Error(r.status);
-            waiver = await r.json();
-            renderWaiver(waiver.text);
+            const w = await r.json();
+            if (typeof w.version !== 'string' || typeof w.sha256 !== 'string' ||
+                typeof w.text !== 'string') throw new Error('bad waiver');
+            renderWaiver(w.text);
+            waiver = w;
         } catch (e) {
             $('waiverBox').textContent = 'Unable to load the waiver. Please reload the page to try again.';
         }
