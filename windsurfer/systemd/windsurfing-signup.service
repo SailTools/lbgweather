@@ -1,5 +1,5 @@
 [Unit]
-Description=Windsurfing lesson sign-up API (loopback, behind Apache)
+Description=Windsurfing lesson sign-up API (Unix socket, behind Apache)
 After=network.target
 
 [Service]
@@ -8,8 +8,13 @@ User=wsignup
 Group=wsignup
 StateDirectory=windsurfing-signup
 StateDirectoryMode=0700
+RuntimeDirectory=windsurfing-signup
+RuntimeDirectoryMode=0755
+# Apache (www-data) is the only other member of this group, so only it can connect
+SupplementaryGroups=wsignup-sock
 UMask=0077
-ExecStart=/usr/bin/python3 /opt/windsurfing-signup/signup_server.py --host 127.0.0.1 --port 8791
+ExecStart=/usr/bin/python3 /opt/windsurfing-signup/signup_server.py \
+    --socket /run/windsurfing-signup/signup.sock --socket-group wsignup-sock
 Restart=always
 RestartSec=5
 
@@ -22,7 +27,7 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictAddressFamilies=AF_UNIX
 RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes

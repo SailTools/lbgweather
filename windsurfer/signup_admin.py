@@ -7,13 +7,14 @@
   status ID ACTION [NOTE]    record an event (e.g. contacted, attended, cancelled)
   delete ID                  permanently delete a sign-up (test entries, deletion
                              requests); backups keep it until they expire (30 days)
-  verify                     check record hashes
+  verify                     check records haven't changed since signing
   mail                       send queued confirmation/notification emails
   backup                     SQLite online backup, keeps the newest 30
   maintenance                mail + daily backup (run by the systemd timer)
 """
 
 import csv
+import fcntl
 import glob
 import os
 import sqlite3
@@ -60,7 +61,8 @@ def cmd_show(db, args):
         sys.exit('no such sign-up')
     print(sc.signed_record_text(r, waiver_text(db, r['waiver_version'])))
     ok = sc.record_hash(r) == r['record_sha256']
-    print(f"Record hash check: {'OK' if ok else 'MISMATCH - record has been altered'}")
+    # an unkeyed hash catches accidental or careless edits, not a deliberate forger
+    print(f"Consistency check: {'OK' if ok else 'FAILED - record changed after signing'}")
     print(f"User agent: {r['user_agent']}")
     if r['duplicate_of']:
         print(f"Possible duplicate of #{r['duplicate_of']}")
@@ -112,9 +114,9 @@ def cmd_verify(db, args):
     bad = 0
     for r in db.execute('SELECT * FROM signups ORDER BY id'):
         if sc.record_hash(r) != r['record_sha256']:
-            print(f"#{r['id']}: hash MISMATCH")
+            print(f"#{r['id']}: consistency check FAILED")
             bad += 1
-    print('all records OK' if not bad else f'{bad} altered record(s)')
+    print('all records consistent' if not bad else f'{bad} record(s) changed after signing')
     return 1 if bad else 0
 
 
@@ -126,6 +128,19 @@ def sendmail(msg, cfg):
 
 
 def cmd_mail(db, args, cfg):
+    # one sender at a time (timer vs a manual run), so nothing is sent twice
+    lock = open(os.path.join(os.path.dirname(cfg['db']), 'mail.lock'), 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        print('mail: another sender is running')
+        return 0
+    with lock:
+        return send_queued(db, cfg)
+
+
+def send_queued(db, cfg):
     failed = 0
     rows = db.execute('SELECT * FROM signups WHERE (confirm_sent_utc IS NULL OR '
                       'notify_sent_utc IS NULL) AND mail_attempts < ? ORDER BY id',
@@ -158,13 +173,23 @@ def cmd_backup(db, args, cfg):
     os.makedirs(cfg['backup_dir'], mode=0o700, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')
     path = os.path.join(cfg['backup_dir'], f'signups-{stamp}.db')
+    tmp = os.path.join(cfg['backup_dir'], f'.tmp-{stamp}-{os.getpid()}.db')
     old_umask = os.umask(0o077)
     try:
-        dst = sqlite3.connect(path)
-        db.backup(dst)
-        dst.close()
+        # write under a temporary name so a failed backup can't pass for today's
+        dst = sqlite3.connect(tmp)
+        try:
+            db.backup(dst)
+            ok = dst.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+        finally:
+            dst.close()
+        if not ok:
+            raise RuntimeError('backup failed integrity check')
+        os.replace(tmp, path)
     finally:
         os.umask(old_umask)
+        if os.path.exists(tmp):
+            os.unlink(tmp)
     for p in sorted(glob.glob(os.path.join(cfg['backup_dir'], 'signups-*.db')))[:-BACKUP_KEEP]:
         os.unlink(p)
     print(f'backup: {path}')

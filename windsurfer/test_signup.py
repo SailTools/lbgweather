@@ -294,6 +294,143 @@ class SignupTest(unittest.TestCase):
         finally:
             db.execute("UPDATE waivers SET sha256=? WHERE version='v1'", (self.waiver['sha256'],))
 
+    # --- review fixes ---
+
+    def test_non_finite_numbers(self):
+        d = self.adult()
+        for v in ('1e309', 'Infinity', '-Infinity', 'NaN'):
+            raw = json.dumps(d).replace('"age": 30', f'"age": {v}').encode()
+            st, res = self.post(None, raw=raw)
+            self.assertEqual((st, res.get('field')), (400, 'age'), v)
+        st, res = self.post(self.adult(age='1e309'))
+        self.assertEqual((st, res.get('field')), (400, 'age'))
+
+    def test_huge_content_length(self):
+        head = (b'POST /api/signup HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n'
+                b'Origin: https://lbgweather.au\r\n')
+        self.assertEqual(self.raw_request(head + b'Content-Length: ' + b'9' * 5000 + b'\r\n\r\n'), b'411')
+
+    def test_retry_with_changed_details_conflicts(self):
+        d = self.adult(email='edit@example.com')
+        st, r1 = self.post(d)
+        self.assertEqual(st, 200)
+        d2 = dict(d, phone='0411 111 111')
+        st, res = self.post(d2)
+        self.assertEqual(st, 409, res)
+
+    def test_retry_survives_waiver_update(self):
+        d = self.adult(email='wv@example.com')
+        _, r1 = self.post(d)
+        orig = self.srv.waiver
+        self.srv.waiver = dict(orig, version='v2', sha256='f' * 64)
+        try:
+            st, r2 = self.post(d)
+        finally:
+            self.srv.waiver = orig
+        self.assertEqual((st, r2.get('receipt')), (200, r1['receipt']))
+
+    def test_slow_body_times_out(self):
+        orig = ss.BODY_DEADLINE
+        ss.BODY_DEADLINE = 1
+        try:
+            s = socket.create_connection(('127.0.0.1', self.port), timeout=5)
+            s.sendall(b'POST /api/signup HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n'
+                      b'Origin: https://lbgweather.au\r\nContent-Length: 100\r\n\r\n{')
+            import time
+            for _ in range(4):  # trickle bytes faster than the per-read timeout
+                time.sleep(0.4)
+                try:
+                    s.sendall(b' ')
+                except OSError:
+                    break
+            resp = s.recv(4096)
+            s.close()
+            self.assertIn(resp.split(b' ', 2)[1], (b'408',))
+        finally:
+            ss.BODY_DEADLINE = orig
+
+    def test_thread_start_failure_releases_slot(self):
+        import socketserver
+        before = self.srv.slots._value
+        orig = socketserver.ThreadingMixIn.process_request
+
+        def boom(*a):
+            raise RuntimeError('cannot start thread')
+        socketserver.ThreadingMixIn.process_request = boom
+        a, b = socket.socketpair()
+        try:
+            with self.assertRaises(RuntimeError):
+                self.srv.process_request(a, ('127.0.0.1', 1))
+        finally:
+            socketserver.ThreadingMixIn.process_request = orig
+            b.close()
+        self.assertEqual(self.srv.slots._value, before)
+
+    def test_backup_failure_leaves_no_file(self):
+        import glob
+
+        class BadDB:
+            def backup(self, dst):
+                raise sqlite3_error('disk full')
+        from sqlite3 import OperationalError as sqlite3_error
+        cfg = dict(self.cfg, backup_dir=os.path.join(self.tmp.name, 'badbackup'))
+        with self.assertRaises(sqlite3_error):
+            sa.cmd_backup(BadDB(), [], cfg)
+        self.assertEqual(glob.glob(os.path.join(cfg['backup_dir'], '*')), [])
+        self.assertEqual(glob.glob(os.path.join(cfg['backup_dir'], '.tmp-*')), [])
+
+    def test_mail_lock_prevents_double_send(self):
+        import fcntl
+        self.post(self.adult(email='lock@example.com'))
+        db = sa.open_db(self.cfg)
+        sent = []
+        orig = sa.sendmail
+        sa.sendmail = lambda msg, cfg: sent.append(msg['To'])
+        lock = open(os.path.join(os.path.dirname(self.cfg['db']), 'mail.lock'), 'w')
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            self.assertEqual(sa.cmd_mail(db, [], self.cfg), 0)
+            self.assertEqual(sent, [])
+        finally:
+            lock.close()
+            sa.sendmail = orig
+
+    def test_confirmation_omits_phone_and_measurements(self):
+        _, res = self.post(self.adult(email='trim@example.com', weight_kg=81.5, height_cm=177))
+        r = self.row(res['id'])
+        body = sc.build_confirmation(r, self.waiver['text'], self.cfg).get_content()
+        for private in (r['phone'], '81.5', '177', r['emergency_phone']):
+            self.assertNotIn(private, body)
+        self.assertIn(r['emergency_name'], body)
+        full = sc.signed_record_text(r, self.waiver['text'])
+        self.assertIn(r['phone'], full)
+
+    def test_unix_socket_server_trusts_xff(self):
+        path = os.path.join(self.tmp.name, 's.sock')
+        srv = ss.UnixServer(path, self.cfg)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o660)
+            body = json.dumps(self.adult(email='unix@example.com')).encode()
+            s = socket.socket(socket.AF_UNIX)
+            s.connect(path)
+            s.sendall(b'POST /api/signup HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n'
+                      b'Origin: https://lbgweather.au\r\nX-Forwarded-For: 1.2.3.4, 198.51.100.77\r\n'
+                      + f'Content-Length: {len(body)}\r\n\r\n'.encode() + body)
+            resp = b''
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                resp += chunk
+            s.close()
+            res = json.loads(resp.split(b'\r\n\r\n', 1)[1])
+            r = self.row(res['id'])
+            self.assertEqual((r['peer_ip'], r['client_ip']), ('unix', '198.51.100.77'))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS signups (
     client_ip TEXT NOT NULL,
     user_agent TEXT NOT NULL,
     record_sha256 TEXT NOT NULL,
+    request_sha256 TEXT,
     duplicate_of INTEGER,
     confirm_sent_utc TEXT,
     notify_sent_utc TEXT,
@@ -73,7 +74,7 @@ CREATE TABLE IF NOT EXISTS events (
     note TEXT NOT NULL
 );
 """
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # fields covered by record_sha256, in a fixed order
 RECORD_FIELDS = [
@@ -134,6 +135,9 @@ def init_db(db):
     if ver > SCHEMA_VERSION:
         raise RuntimeError(f'database schema {ver} is newer than this code')
     db.executescript(SCHEMA)
+    cols = {r['name'] for r in db.execute('PRAGMA table_info(signups)')}
+    if 'request_sha256' not in cols:  # v1 -> v2
+        db.execute('ALTER TABLE signups ADD COLUMN request_sha256 TEXT')
     db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
     for path in sorted(glob.glob(os.path.join(WAIVER_DIR, 'v*.txt'))):
         version = os.path.basename(path)[:-4]
@@ -161,8 +165,9 @@ def record_hash(rec):
     return hashlib.sha256(canon.encode('utf-8')).hexdigest()
 
 
-def signed_record_text(rec, waiver_text):
-    """Plain-text copy of a signed record, used for email and printing."""
+def signed_record_text(rec, waiver_text, full=True):
+    """Plain-text copy of a signed record. full=False (for email) leaves out phone
+    numbers and body measurements, in case the address was mistyped."""
     yn = lambda v: 'Yes' if v else 'No'
     lines = [
         f"Receipt: {rec['receipt']}",
@@ -171,23 +176,24 @@ def signed_record_text(rec, waiver_text):
         'PARTICIPANT',
         f"  Name:       {rec['name']}",
         f"  Email:      {rec['email']}",
-        f"  Phone:      {rec['phone']}",
+        f"  Phone:      {rec['phone'] if full else '(not shown)'}",
         f"  Age:        {rec['age']}",
-        f"  Weight:     {rec['weight_kg']:g} kg",
-        f"  Height:     {rec['height_cm']:g} cm",
+        f"  Weight:     {rec['weight_kg']:g} kg" if full else None,
+        f"  Height:     {rec['height_cm']:g} cm" if full else None,
         f"  Sailing:    {rec['sailing_notes']}",
         f"  Windsurfing: {WINDSURF_LEVELS.get(rec['windsurf_level'], rec['windsurf_level'])}"
         + (f" - {rec['windsurf_notes']}" if rec['windsurf_notes'] else ''),
         '',
         'EMERGENCY CONTACT',
-        f"  {rec['emergency_name']} ({rec['emergency_relationship']}), {rec['emergency_phone']}",
+        f"  {rec['emergency_name']} ({rec['emergency_relationship']})"
+        + (f", {rec['emergency_phone']}" if full else ''),
     ]
     if rec['is_minor']:
         lines += [
             '',
             'PARENT / LEGAL GUARDIAN',
             f"  Name:         {rec['guardian_name']} ({rec['guardian_relationship']})",
-            f"  Phone:        {rec['guardian_phone']}",
+            f"  Phone:        {rec['guardian_phone'] if full else '(not shown)'}",
             f"  Email:        {rec['guardian_email']}",
             f"  I am the participant's parent or legal guardian: {yn(rec['guardian_ack'])}",
             f"  I will be present at every lesson: {yn(rec['guardian_present_ack'])}",
@@ -211,7 +217,7 @@ def signed_record_text(rec, waiver_text):
         f"on {local_time(rec['created_utc'])} from IP {rec['client_ip']}",
         f"Record hash: {rec['record_sha256']}",
     ]
-    return '\n'.join(lines) + '\n'
+    return '\n'.join(x for x in lines if x is not None) + '\n'
 
 
 def build_confirmation(rec, waiver_text, cfg):
@@ -233,7 +239,7 @@ def build_confirmation(rec, waiver_text, cfg):
         + f"Lesson information, what to bring and videos: {SITE_URL}\n\n"
         "Below is a copy of the sign-up form and waiver you signed. Please keep it "
         "for your records. If any details are wrong, reply to this email.\n\n"
-        + signed_record_text(rec, waiver_text)
+        + signed_record_text(rec, waiver_text, full=False)
     )
     msg.set_content(body)
     return msg

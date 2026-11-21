@@ -10,10 +10,16 @@ Emails are only queued in the database; signup_admin.py sends them.
 
 import argparse
 import collections
+import grp
+import hashlib
 import ipaddress
 import json
+import math
+import os
 import re
 import secrets
+import socket
+import socketserver
 import sys
 import threading
 import time
@@ -26,6 +32,7 @@ import signup_common as sc
 MAX_BODY = 64 * 1024
 MAX_HANDLERS = 8
 SOCKET_TIMEOUT = 10
+BODY_DEADLINE = 15        # seconds to receive the whole request body
 RATE_PER_IP = 10          # sign-ups per IP per hour
 RATE_WINDOW = 3600
 RATE_TABLE_MAX = 10000
@@ -85,7 +92,7 @@ def clean_number(v, field, label, lo, hi, integer=False):
             v = float(v) if v else None
         except ValueError:
             v = None
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
         raise ValidationError(field, f'{label} is required')
     if integer and v != int(v):
         raise ValidationError(field, f'{label} must be a whole number')
@@ -202,12 +209,13 @@ class RateLimiter:
             return ok
 
 
-class Server(ThreadingHTTPServer):
+class SignupServerMixin:
+    """Bounded concurrency and shared state, for the TCP and Unix socket servers."""
     daemon_threads = True
     request_queue_size = 16
+    trust_xff = False  # TCP: only from 127.0.0.1; Unix socket: always (only Apache can connect)
 
-    def __init__(self, addr, cfg):
-        super().__init__(addr, Handler)
+    def setup_state(self, cfg):
         self.cfg = cfg
         self.slots = threading.BoundedSemaphore(MAX_HANDLERS)
         self.limiter = RateLimiter()
@@ -225,13 +233,44 @@ class Server(ThreadingHTTPServer):
                 pass
             self.shutdown_request(request)
             return
-        super().process_request(request, client_address)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            # the request thread never started, so it won't release the slot
+            self.slots.release()
+            self.shutdown_request(request)
+            raise
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
             self.slots.release()
+
+
+class Server(SignupServerMixin, ThreadingHTTPServer):
+    """TCP server, used for development and tests."""
+    def __init__(self, addr, cfg):
+        ThreadingHTTPServer.__init__(self, addr, Handler)
+        self.setup_state(cfg)
+
+
+class UnixServer(SignupServerMixin, socketserver.ThreadingUnixStreamServer):
+    """Production server: a Unix socket that only Apache's group can connect to."""
+    trust_xff = True
+
+    def __init__(self, path, cfg, group=None):
+        if os.path.exists(path):
+            os.unlink(path)
+        old = os.umask(0o117)
+        try:
+            socketserver.ThreadingUnixStreamServer.__init__(self, path, Handler)
+        finally:
+            os.umask(old)
+        if group:
+            os.chown(path, -1, grp.getgrnam(group).gr_gid)
+        os.chmod(path, 0o660)
+        self.setup_state(cfg)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -267,8 +306,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(status, obj)
 
     def client_ip(self):
-        peer = self.client_address[0]
-        if peer == '127.0.0.1':
+        if isinstance(self.client_address, tuple) and self.client_address:
+            peer = self.client_address[0]
+        else:
+            peer = 'unix'
+        if self.server.trust_xff or peer == '127.0.0.1':
             # Apache appends the real client as the last X-Forwarded-For entry
             xff = self.headers.get_all('X-Forwarded-For') or []
             parts = [p.strip() for h in xff for p in h.split(',')]
@@ -278,6 +320,25 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     pass
         return peer, peer
+
+    def read_body(self, length):
+        """Read the body within BODY_DEADLINE overall, not just per read."""
+        deadline = time.monotonic() + BODY_DEADLINE
+        chunks, got = [], 0
+        while got < length:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            self.connection.settimeout(min(remaining, SOCKET_TIMEOUT))
+            try:
+                chunk = self.rfile.read1(min(length - got, 16384))
+            except socket.timeout:
+                return None
+            if not chunk:
+                return None
+            chunks.append(chunk)
+            got += len(chunk)
+        return b''.join(chunks)
 
     def do_GET(self):
         path = self.path.split('?')[0]
@@ -295,7 +356,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get('Transfer-Encoding'):
             return self.error(411, 'Content-Length required')
         lengths = self.headers.get_all('Content-Length') or []
-        if len(lengths) != 1 or not lengths[0].isdigit():
+        if len(lengths) != 1 or not lengths[0].isdigit() or len(lengths[0]) > 9:
             return self.error(411, 'Content-Length required')
         length = int(lengths[0])
         if length > MAX_BODY:
@@ -306,9 +367,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get('Origin') not in self.server.cfg['origins']:
             return self.error(403, 'Forbidden')
         try:
-            body = self.rfile.read(length)
-            if len(body) != length:
-                return self.error(400, 'Incomplete request')
+            body = self.read_body(length)
+            if body is None:
+                return self.error(408, 'Request timed out')
             data = json.loads(body.decode('utf-8'))
         except (OSError, UnicodeDecodeError, ValueError):
             return self.error(400, 'Invalid request')
@@ -320,19 +381,33 @@ class Handler(BaseHTTPRequestHandler):
         if data.get('website'):
             return self.send_json(200, {'ok': True, 'receipt': secrets.token_hex(4).upper()})
 
+        # a retry after a lost response returns the original receipt, but only if
+        # it is the same submission (checked before validation, so a waiver update
+        # in between doesn't turn a stored sign-up into an error)
+        request_sha = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+        db = self.server.db
+        with self.server.db_lock:
+            existing = db.execute('SELECT id, receipt, request_sha256 FROM signups '
+                                  'WHERE submission_uuid=?',
+                                  (str(data.get('submission_uuid', ''))[:64],)).fetchone()
+        if existing:
+            if existing['request_sha256'] != request_sha:
+                return self.error(409, 'This form was already submitted with different details. '
+                                  'Please reload the page to submit again.')
+            return self.send_json(200, {'ok': True, 'receipt': existing['receipt'],
+                                        'id': existing['id']})
+
         waiver = self.server.waiver
         try:
             rec = validate(data, waiver)
         except ValidationError as e:
             return self.error(400, e.message, e.field)
 
-        db = self.server.db
         with self.server.db_lock:
-            existing = db.execute('SELECT id, receipt FROM signups WHERE submission_uuid=?',
-                                  (rec['submission_uuid'],)).fetchone()
-            if existing:  # double submit / retry after a lost response
-                return self.send_json(200, {'ok': True, 'receipt': existing['receipt'],
-                                            'id': existing['id']})
+            if db.execute('SELECT 1 FROM signups WHERE submission_uuid=?',
+                          (rec['submission_uuid'],)).fetchone():
+                return self.error(409, 'This form was already submitted. '
+                                  'Please reload the page to submit again.')
             if not self.server.limiter.allow(ip):
                 return self.error(429, 'Too many sign-ups from your network. '
                                   'Please try again later.')
@@ -353,6 +428,7 @@ class Handler(BaseHTTPRequestHandler):
                 "strftime('%Y-%m-%dT%H:%M:%SZ','now',?) ORDER BY id LIMIT 1",
                 (rec['email'], f'-{DUPLICATE_DAYS} days')).fetchone()
             rec['duplicate_of'] = dup['id'] if dup else None
+            rec['request_sha256'] = request_sha
             cols = list(rec)
             cur = db.execute(f"INSERT INTO signups ({','.join(cols)}) VALUES "
                              f"({','.join('?' * len(cols))})", [rec[c] for c in cols])
@@ -364,12 +440,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--host', default='127.0.0.1')
     ap.add_argument('--port', type=int, default=8791)
+    ap.add_argument('--socket', help='listen on this Unix socket instead of TCP')
+    ap.add_argument('--socket-group', help='group allowed to connect to the socket')
     ap.add_argument('--config')
     args = ap.parse_args()
     cfg = sc.load_config(args.config)
-    srv = Server((args.host, args.port), cfg)
-    print(f'listening on {args.host}:{args.port}, waiver {srv.waiver["version"]}',
-          flush=True)
+    if args.socket:
+        srv = UnixServer(args.socket, cfg, args.socket_group)
+        where = args.socket
+    else:
+        srv = Server((args.host, args.port), cfg)
+        where = f'{args.host}:{args.port}'
+    print(f'listening on {where}, waiver {srv.waiver["version"]}', flush=True)
     srv.serve_forever()
 
 
