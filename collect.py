@@ -41,6 +41,10 @@ QUARANTINE_S = 120
 DISK_WARN_MB = 500
 DISK_STOP_MB = 200
 BACKOFF = (2, 5, 15, 30, 60, 120)
+# One-shot mode: how many packets to sample and how long to wait for a
+# LOOP1/LOOP2 pair before settling for what arrived.
+ONCE_PACKETS = 8
+ONCE_TIMEOUT_S = 12
 
 
 def _stderr(line):
@@ -197,6 +201,9 @@ class Collector:
             try:
                 self.port = open_port(self.port_name, self.args.baud)
                 self.baud = self.args.baud
+            except PermissionError:
+                # Someone else holds it. Not a fault; not our port this cycle.
+                return False
             except Exception as e:
                 log('open %s failed: %s' % (self.port_name, e))
                 return False
@@ -295,7 +302,53 @@ class Collector:
             return False
         return time.monotonic() >= self.quarantine_until
 
+    def run_once(self):
+        """Take ONE observation and exit, holding the port for a few seconds.
+
+        This is what makes running alongside WeatherLink possible. WeatherLink
+        opens COM4 periodically to download; a collector that streams LOOP
+        continuously would starve it and kill the cloud feed, which is the same
+        outage as a cutover. Grabbing one sample and releasing costs a couple of
+        seconds a minute.
+
+        A busy port is NOT a fault here. It means WeatherLink is mid-download,
+        which is exactly what it should be doing, so we skip this minute and
+        leave it alone.
+        """
+        try:
+            if not self.connect():
+                self.hb.beat('port_busy', {'note': 'another owner has the port'})
+                log('port unavailable this cycle; leaving it to the other owner')
+                return 0
+        except Exception as e:
+            log('connect failed: %s' % e)
+            return 0
+
+        latest = {'loop1': None, 'loop2': None}
+        deadline = time.monotonic() + ONCE_TIMEOUT_S
+        try:
+            for pkt in self.link.loop_packets(count=ONCE_PACKETS):
+                latest[pkt['kind']] = pkt
+                have_both = latest['loop1'] and latest['loop2']
+                if have_both or time.monotonic() > deadline:
+                    break
+            self.link.stop_loop()
+        except (LinkError, NotAwake, OSError) as e:
+            log('one-shot read failed: %s' % e)
+            self.hb.beat('down', {'reason': str(e)[:120]})
+            self.close()
+            return 0
+
+        self.emit(latest)
+        self.hb.beat('ok', {'observations': self.stats['observations'],
+                            'mode': 'once', 'port': self.port_name,
+                            'crc_errors': self.link.crc_errors if self.link else 0})
+        self.close()
+        return 0
+
     def run(self):
+        if self.args.once:
+            return self.run_once()
         period = self.args.period
         next_emit = time.monotonic()
         deadline = (time.monotonic() + self.args.seconds
@@ -393,6 +446,9 @@ def main(argv=None):
                    help='run for this long then exit (capture mode)')
     p.add_argument('--stdout', action='store_true',
                    help='print observations instead of spooling them')
+    p.add_argument('--once', action='store_true',
+                   help='take one observation and exit, releasing the '
+                        'port -- for running alongside WeatherLink')
     p.add_argument('--sim', action='store_true',
                    help='drive the console simulator instead of a port')
     p.add_argument('--verbose', action='store_true')
