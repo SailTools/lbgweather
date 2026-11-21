@@ -105,7 +105,7 @@ def load_config(path=None):
     return {
         'db': c.get('db', '/var/lib/windsurfing-signup/signups.db'),
         'notify_to': c.get('notify_to', ''),
-        'mail_from': c.get('mail_from', 'lbgweather@wstracker.org'),
+        'mail_from': c.get('mail_from', 'windsurfing@wstracker.org'),
         'origins': c.get('origins', 'https://lbgweather.au https://www.lbgweather.au').split(),
         'backup_dir': c.get('backup_dir', '/var/lib/windsurfing-signup/backup'),
         'daily_cap': int(c.get('daily_cap', '200')),
@@ -217,9 +217,7 @@ def build_confirmation(rec, waiver_text, cfg):
     msg = EmailMessage()
     msg['Subject'] = 'Windsurfing lessons: sign-up received'
     msg['From'] = f"LBG Windsurfing <{cfg['mail_from']}>"
-    msg['To'] = to
-    if cfg['notify_to']:
-        msg['Reply-To'] = cfg['notify_to']
+    msg['To'] = to  # replies go to mail_from, an alias for the organiser
     greeting = rec['guardian_name'] if rec['is_minor'] else rec['name']
     body = (
         f"Hi {greeting},\n\n"
