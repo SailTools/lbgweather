@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Windsurfing lesson sign-up API, run behind Apache on loopback.
+"""Windsurfing lesson sign-up API, run behind Apache on a Unix socket.
 
 GET  /api/waiver  current waiver version, text and hash
 GET  /api/health  "ok"
@@ -140,10 +140,8 @@ def validate(data, waiver):
     r['height_cm'] = clean_number(data.get('height_cm'), 'height_cm', 'Height', 90, 230)
     r['sailing_notes'] = clean_text(data.get('sailing_notes'), 'sailing_notes',
                                     'Previous sailing experience', max_len=1000)
-    r['windsurf_level'] = clean_choice(data.get('windsurf_level'), 'windsurf_level',
-                                       'windsurfing experience', sc.WINDSURF_LEVELS)
     r['windsurf_notes'] = clean_text(data.get('windsurf_notes'), 'windsurf_notes',
-                                     'Windsurfing experience details', max_len=1000, required=False)
+                                     'Previous windsurfing experience', max_len=1000)
     r['emergency_name'] = clean_text(data.get('emergency_name'), 'emergency_name',
                                      'Emergency contact name', min_len=2)
     r['emergency_relationship'] = clean_text(data.get('emergency_relationship'),

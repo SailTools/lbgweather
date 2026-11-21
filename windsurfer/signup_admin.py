@@ -46,12 +46,12 @@ def cmd_list(db, args):
     last = {r['signup_id']: r['action'] for r in db.execute(
         'SELECT signup_id, action FROM events ORDER BY id')}
     print(f"{'ID':>4}  {'Submitted':<16} {'Name':<24} {'Age':>3} {'Kg':>4} {'Cm':>4} "
-          f"{'Windsurf':<8} {'Status':<10} Email")
+          f"{'Status':<10} Email")
     for r in rows:
         flags = (' M' if r['is_minor'] else '') + (f" dup#{r['duplicate_of']}" if r['duplicate_of'] else '')
         sent = '' if r['confirm_sent_utc'] else ' unsent'
         print(f"{r['id']:>4}  {sc.local_time(r['created_utc'])[4:20]:<16} {r['name'][:24]:<24} "
-              f"{r['age']:>3} {r['weight_kg']:>4g} {r['height_cm']:>4g} {r['windsurf_level']:<8} "
+              f"{r['age']:>3} {r['weight_kg']:>4g} {r['height_cm']:>4g} "
               f"{last.get(r['id'], 'new'):<10} {r['email']}{flags}{sent}")
 
 

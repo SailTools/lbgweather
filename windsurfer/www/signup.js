@@ -115,7 +115,7 @@
             name: v('name'), email: v('email'), phone: v('phone'),
             age: v('age'), weight_kg: v('weight_kg'), height_cm: v('height_cm'),
             sailing_notes: v('sailing_notes'),
-            windsurf_level: v('windsurf_level'), windsurf_notes: v('windsurf_notes'),
+            windsurf_notes: v('windsurf_notes'),
             emergency_name: v('emergency_name'), emergency_relationship: v('emergency_relationship'),
             emergency_phone: v('emergency_phone'),
             guardian_name: minor ? v('guardian_name') : '',
@@ -133,7 +133,7 @@
     // quick client-side checks; the server re-validates everything
     function precheck() {
         const required = ['name', 'email', 'phone', 'age', 'weight_kg', 'height_cm',
-                          'sailing_notes', 'windsurf_level', 'emergency_name',
+                          'sailing_notes', 'windsurf_notes', 'emergency_name',
                           'emergency_relationship', 'emergency_phone'];
         if (isMinor()) required.push('guardian_name', 'guardian_relationship', 'guardian_phone', 'guardian_email');
         for (const id of required) {

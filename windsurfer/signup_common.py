@@ -36,7 +36,6 @@ CREATE TABLE IF NOT EXISTS signups (
     weight_kg REAL NOT NULL,
     height_cm REAL NOT NULL,
     sailing_notes TEXT NOT NULL,
-    windsurf_level TEXT NOT NULL,
     windsurf_notes TEXT NOT NULL,
     emergency_name TEXT NOT NULL,
     emergency_relationship TEXT NOT NULL,
@@ -80,7 +79,7 @@ SCHEMA_VERSION = 2
 RECORD_FIELDS = [
     'receipt', 'submission_uuid', 'created_utc', 'name', 'email', 'phone',
     'age', 'weight_kg', 'height_cm', 'sailing_notes',
-    'windsurf_level', 'windsurf_notes', 'emergency_name',
+    'windsurf_notes', 'emergency_name',
     'emergency_relationship', 'emergency_phone', 'is_minor',
     'guardian_name', 'guardian_relationship', 'guardian_phone',
     'guardian_email', 'guardian_ack', 'guardian_present_ack', 'swim_ack',
@@ -88,12 +87,6 @@ RECORD_FIELDS = [
     'signer_name', 'signer_role', 'peer_ip', 'client_ip', 'user_agent',
 ]
 
-WINDSURF_LEVELS = {
-    'none': 'Never tried',
-    'tried': 'Tried it once or twice',
-    'basic': 'Can get going and turn around',
-    'upwind': 'Can sail upwind and tack/gybe',
-}
 
 
 def utcnow():
@@ -181,8 +174,7 @@ def signed_record_text(rec, waiver_text, full=True):
         f"  Weight:     {rec['weight_kg']:g} kg" if full else None,
         f"  Height:     {rec['height_cm']:g} cm" if full else None,
         f"  Sailing:    {rec['sailing_notes']}",
-        f"  Windsurfing: {WINDSURF_LEVELS.get(rec['windsurf_level'], rec['windsurf_level'])}"
-        + (f" - {rec['windsurf_notes']}" if rec['windsurf_notes'] else ''),
+        f"  Windsurfing: {rec['windsurf_notes']}",
         '',
         'EMERGENCY CONTACT',
         f"  {rec['emergency_name']} ({rec['emergency_relationship']})"
@@ -256,7 +248,7 @@ def build_notification(rec, cfg):
         f"Name:        {rec['name']}\n"
         f"Age:         {rec['age']}{' - MINOR, guardian ' + rec['guardian_name'] if rec['is_minor'] else ''}\n"
         f"Sailing:     {rec['sailing_notes'][:200]}\n"
-        f"Windsurfing: {WINDSURF_LEVELS.get(rec['windsurf_level'], rec['windsurf_level'])}\n"
+        f"Windsurfing: {rec['windsurf_notes'][:200]}\n"
         + (f"Possible duplicate of #{rec['duplicate_of']}\n" if rec['duplicate_of'] else '')
         + "\nFull details: ssh root@lbgweather wsignup-admin show "
         f"{rec['id']}\n"

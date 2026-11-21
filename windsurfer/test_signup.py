@@ -70,7 +70,7 @@ class SignupTest(unittest.TestCase):
             name='Alex Example', email='alex@example.com', phone='0412 345 678',
             age=30, weight_kg=75, height_cm=180,
             sailing_notes='Lasers at uni',
-            windsurf_level='none', windsurf_notes='',
+            windsurf_notes='Never tried',
             emergency_name='Sam Example', emergency_relationship='Partner',
             emergency_phone='0498 765 432',
             swim_ack=True, waiver_ack=True, esign_ack=True,
@@ -137,7 +137,7 @@ class SignupTest(unittest.TestCase):
                  ('email', 'a@b.com\nBcc: x@y.z'), ('phone', '123'), ('phone', 'abc12345678'),
                  ('age', 4), ('age', 12.5), ('age', 'ten'), ('age', True),
                  ('weight_kg', 500), ('height_cm', None), ('sailing_notes', ''),
-                 ('windsurf_notes', 'x' * 1001), ('emergency_phone', ''),
+                 ('windsurf_notes', 'x' * 1001), ('windsurf_notes', ''), ('emergency_phone', ''),
                  ('name', 'Alex‮Example'), ('name', 'Alex\nExample')]
         for f, v in cases:
             st, res = self.post(self.adult(**{f: v}))
