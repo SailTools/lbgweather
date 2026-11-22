@@ -24,11 +24,11 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from davis_protocol import LOOP_SIZE, crc_ok, decode_loop, mph_to_kt  # noqa: E402
 
-VERSION = 'wlproxy-0.2'
+VERSION = 'wlproxy-0.3'
 SUMMARY_S = 60
 HEARTBEAT_S = 15
 REOPEN_BACKOFF = (1, 2, 5, 10, 30)
-LOOP_FRESH_S = 30
+LOOP_FRESH_S = 90               # WeatherLink polls LOOP about once a minute
 SERIAL_WRITE_TIMEOUT_S = 2
 CLIENT_SEND_TIMEOUT_S = 5
 # host talking but console silent this long: reopen the port
