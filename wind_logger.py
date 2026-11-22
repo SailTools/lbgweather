@@ -14,6 +14,13 @@ from datetime import datetime
 
 WEATHER_URL = "https://canberrayc.com/admin/php/cyc/getWeather.php"
 LOG_BASE_DIR = "wind_logs"
+# 1-minute observations from the clubhouse PC (station cyc2), projected to CSV
+# by cyc_store. Used in preference to the 15-minute cloud feed when fresh.
+DIRECT_BASE_DIR = os.environ.get('CYC_DIRECT_DIR', "wind_logs_collector")
+DIRECT_MAX_AGE_S = 180
+# Age of the direct feed for its own watchdog. Written every minute even when
+# stale: the fallback to the cloud would otherwise hide a dead collector.
+DIRECT_STATUS_FILE = "direct_status.json"
 STATUS_FILE = "status.json"
 # Shared with cyc_store.py. Both writers must name the SAME directory and the
 # same lock file, or the lock protects nothing at all. The store puts its day
@@ -54,6 +61,79 @@ CSV_FIELDS = [
     'timestamp', 'wind_kt', 'wind_avg_kt',
     'wind_dir', 'wind_gust_kt', 'temp_c', 'humidity'
 ]
+
+def read_direct(now=None):
+    """Latest direct observation if fresh, else None. Never raises."""
+    now = now or time.time()
+    row = latest_direct(now)
+    if row is None or now - row['obs_epoch'] > DIRECT_MAX_AGE_S:
+        return None
+    return row
+
+
+def latest_direct(now=None):
+    """Newest direct observation of today or yesterday, however old."""
+    now = now or time.time()
+    # today's file, and yesterday's just after midnight
+    for day in (now, now - 86400):
+        d = datetime.fromtimestamp(day)
+        path = os.path.join(DIRECT_BASE_DIR, d.strftime('%Y'), d.strftime('%m'),
+                            d.strftime('%d') + '.csv')
+        try:
+            with open(path, newline='') as f:
+                rows = list(csv.DictReader(f))
+        except (OSError, csv.Error):
+            continue
+        if not rows:
+            continue
+        row = rows[-1]
+        try:
+            obs_ts = datetime.strptime(row['timestamp'],
+                                       '%Y-%m-%d %H:%M:%S').timestamp()
+        except (KeyError, TypeError, ValueError):
+            return None
+        if obs_ts - now > 120:
+            return None             # future-dated: a wrong collector clock
+        if row.get('wind_kt') in (None, ''):
+            return None
+        out = {k: row.get(k) for k in CSV_FIELDS if k != 'timestamp'}
+        out['obs_epoch'] = int(obs_ts)
+        return out
+    return None
+
+
+def write_direct_status(now=None):
+    """Publish the direct feed's own age for feed_watch."""
+    now = now or time.time()
+    row = latest_direct(now)
+    if row is not None:
+        obs = row['obs_epoch']
+    else:
+        # no rows since yesterday: keep the last known time so the age grows
+        try:
+            with open(DIRECT_STATUS_FILE) as f:
+                obs = json.load(f).get('last_obs_epoch')
+        except (OSError, ValueError, AttributeError):
+            obs = None
+    doc = {
+        'station': 'cyc2', 'source': 'direct',
+        'last_obs_epoch': obs,
+        'last_obs_ts': (datetime.fromtimestamp(obs).isoformat(timespec='seconds')
+                        if obs else None),
+        'obs_age_s': int(now - obs) if obs else None,
+        'written_at_epoch': int(now),
+        'written_at': datetime.fromtimestamp(now).isoformat(timespec='seconds'),
+    }
+    tmp = DIRECT_STATUS_FILE + '.tmp'
+    try:
+        with open(tmp, 'w') as f:
+            json.dump(doc, f, indent=1, sort_keys=True)
+            f.write('\n')
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, DIRECT_STATUS_FILE)
+    except OSError as e:
+        print(f"direct status write failed: {e}", file=sys.stderr)
+
 
 def fetch_weather():
     """Fetch current weather from CYC API"""
@@ -226,7 +306,7 @@ def note_failure(logged):
     return count, last, persisted
 
 
-def write_status(weather_json, logged=True):
+def write_status(weather_json, logged=True, direct=None):
     """Record the feed's OWN timestamp so staleness is detectable.
 
     The CSV deliberately keeps its datetime.now() timestamp - changing it would
@@ -239,18 +319,22 @@ def write_status(weather_json, logged=True):
     'generated_at' (when the PHP proxy built the response). The gap between them
     is the real staleness. Written here for feed_watch.py to alarm on.
     """
-    try:
-        data = weather_json['sensors'][0]['data'][0]
-        obs_ts = int(data['ts'])
-    except (KeyError, IndexError, TypeError, ValueError):
-        return
-    generated = weather_json.get('generated_at')
+    if direct is not None:
+        obs_ts = direct['obs_epoch']
+        generated = None
+    else:
+        try:
+            data = weather_json['sensors'][0]['data'][0]
+            obs_ts = int(data['ts'])
+        except (KeyError, IndexError, TypeError, ValueError):
+            return
+        generated = weather_json.get('generated_at')
     now = time.time()
     fail_count, fail_last, fail_persisted = note_failure(logged)
 
     doc = {
         'station': 'cyc1',
-        'source': 'cloud',
+        'source': 'direct' if direct is not None else 'cloud',
         'last_obs_epoch': obs_ts,
         'last_obs_ts': datetime.fromtimestamp(obs_ts).isoformat(timespec='seconds'),
         'last_fetch_epoch': int(now),
@@ -286,14 +370,22 @@ def write_status(weather_json, logged=True):
 
 
 def main():
-    weather = fetch_weather()
-    data = extract_wind_data(weather)
+    write_direct_status()
+    direct = read_direct()
+    if direct is not None:
+        weather = None
+        data = {k: direct[k] for k in CSV_FIELDS if k != 'timestamp'}
+        data['timestamp'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    else:
+        weather = fetch_weather()
+        data = extract_wind_data(weather)
     logged = log_data(data)
     # Status is written either way -- the feed's age is still true and useful.
     # But it carries the failure, and we exit non-zero, so a dropped sample is
     # visible to the watchdog and to cron rather than only in wind.log.
-    write_status(weather, logged=logged)
-    print(f"{data['timestamp']}: {data['wind_kt']} kt, "
+    write_status(weather, logged=logged, direct=direct)
+    print(f"{data['timestamp']} [{'direct' if direct else 'cloud'}]: "
+          f"{data['wind_kt']} kt, "
           f"avg {data['wind_avg_kt']} kt, "
           f"gust {data['wind_gust_kt']} kt, "
           f"dir {data['wind_dir']}°"
