@@ -312,6 +312,79 @@ def test_unreadable_latch_during_a_failure_still_alarms():
               % w.health().get('severity'))
 
 
+def test_min_interval_caps_all_mail():
+    print('\n== --min-interval caps every mail, and holds rather than drops ==')
+    with Watch() as w:
+        cap = ['--min-interval', '1800']
+        w.set_age(60)
+        w.run(*cap)
+        w.set_age(3600)
+        check(w.mailed(w.run(*cap)), 'first alarm mails')
+        w.set_age(60)
+        out = w.run(*cap)
+        check(not w.mailed(out), 'recovery 1 minute later is held by the cap')
+        check(w.st().get('pending_mail') == 'recovered',
+              'and kept pending, not dropped')
+        st = w.st()
+        st['last_mail_epoch'] -= 1801            # half an hour passes
+        with open(w.state, 'w') as f:
+            json.dump(st, f)
+        check(w.mailed(w.run(*cap)), 'the held recovery goes once allowed')
+        check(not w.mailed(w.run(*cap)), 'and only once')
+
+
+def test_min_interval_flapping():
+    print('\n== a flapping feed produces at most one mail per interval ==')
+    with Watch() as w:
+        cap = ['--min-interval', '1800']
+        w.set_age(60)
+        w.run(*cap)
+        mails = 0
+        for age in (3600, 60, 3600, 60, 3600, 60):
+            w.set_age(age)
+            mails += w.mailed(w.run(*cap))
+        check(mails == 1, 'six transitions inside the window mail once (%d)'
+              % mails)
+
+
+def test_email_list_overrides_default():
+    print('\n== --email-list replaces the notify list ==')
+    sys.path.insert(0, HERE)
+    import feed_watch
+    sent = {}
+
+    class P:
+        returncode = 0
+        stderr = ''
+
+    def fake_run(cmd, input=None, **kw):
+        sent['msg'] = input
+        return P()
+    d = tempfile.mkdtemp(prefix='feedwatch-list-')
+    path = os.path.join(d, 'direct.txt')
+    with open(path, 'w') as f:
+        f.write('# comment\na@example.invalid\n')
+    real = feed_watch.subprocess.run
+    feed_watch.subprocess.run = fake_run
+    try:
+        feed_watch.send_email('s', 'b', email_list=path)
+    finally:
+        feed_watch.subprocess.run = real
+        shutil.rmtree(d, ignore_errors=True)
+    check('To: a@example.invalid' in sent.get('msg', ''),
+          'mail goes only to the addresses in that file')
+
+
+def test_label_in_subject():
+    print('\n== --label names the feed ==')
+    with Watch() as w:
+        w.set_age(60)
+        w.run()
+        w.set_age(3600)
+        out = w.run('--label', 'direct feed')
+        check(w.mailed(out), 'alarm mails with a label')
+
+
 def main():
     for fn in [test_episode_lifecycle, test_episode_survives_a_dip_to_warn,
                test_undelivered_alarm_is_not_discarded,
@@ -323,7 +396,9 @@ def main():
                test_losing_the_state_file_does_not_disarm,
                test_marker_absent_means_never_deployed,
                test_dropped_samples_alarm,
-               test_unreadable_latch_during_a_failure_still_alarms]:
+               test_unreadable_latch_during_a_failure_still_alarms,
+               test_min_interval_caps_all_mail, test_min_interval_flapping,
+               test_email_list_overrides_default, test_label_in_subject]:
         fn()
     print()
     if FAILURES:

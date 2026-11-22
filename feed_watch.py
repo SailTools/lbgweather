@@ -50,19 +50,20 @@ RETRY_S = 900
 SKEW_TOLERANCE_S = 120
 
 
-def load_notify_emails():
+def load_notify_emails(path=None):
     """Load notification addresses, one per line. Matches water_quality.py."""
+    path = path or EMAIL_LIST_FILE
     try:
-        with open(EMAIL_LIST_FILE) as f:
+        with open(path) as f:
             lines = [line.strip() for line in f]
             return [line for line in lines if line and not line.startswith('#')]
     except FileNotFoundError:
-        print('%s not found, no email sent' % EMAIL_LIST_FILE, file=sys.stderr)
+        print('%s not found, no email sent' % path, file=sys.stderr)
         return []
 
 
-def send_email(subject, html_body):
-    recipients = load_notify_emails()
+def send_email(subject, html_body, email_list=None):
+    recipients = load_notify_emails(email_list)
     if not recipients:
         return False
     msg = MIMEText(html_body, 'html')
@@ -272,6 +273,13 @@ def main(argv=None):
                    help='write the health verdict here (default '
                         '<status dir>/feed_health.json); the status document '
                         'itself is never modified')
+    p.add_argument('--email-list', default=None,
+                   help='address file to use instead of %s' % EMAIL_LIST_FILE)
+    p.add_argument('--min-interval', type=int, default=0,
+                   help='never send two mails less than this many seconds '
+                        'apart; a held mail is sent once allowed, not dropped')
+    p.add_argument('--label', default='weather feed',
+                   help='which feed, for the mail subject')
     p.add_argument('--no-mail', action='store_true',
                    help='evaluate and print, send nothing (for testing)')
     p.add_argument('--quiet', action='store_true')
@@ -369,7 +377,12 @@ def main(argv=None):
 
     if pending:
         first_try = (pending != prev_pending)
-        if first_try or now - last_attempt >= RETRY_S:
+        rate_ok = now - last_mail >= args.min_interval
+        due = (first_try or state.get('rate_held')
+               or now - last_attempt >= RETRY_S)
+        # held by the rate cap: send as soon as it allows, not a retry later
+        state['rate_held'] = bool(due and not rate_ok)
+        if due and rate_ok:
             state['last_attempt_epoch'] = now
             recovered = pending in ('recovered', 'alarm_resolved')
             if args.no_mail:
@@ -378,13 +391,14 @@ def main(argv=None):
                 pending = None
             else:
                 subject = {
-                    'alarm': 'lbgweather: weather feed stale',
-                    'recovered': 'lbgweather: feed recovered',
+                    'alarm': 'lbgweather: %s stale',
+                    'recovered': 'lbgweather: %s recovered',
                     'alarm_resolved':
-                        'lbgweather: feed went stale and has recovered',
-                }[pending]
+                        'lbgweather: %s went stale and has recovered',
+                }[pending] % args.label
                 if send_email(subject,
-                              body_html(status, problems, now, recovered)):
+                              body_html(status, problems, now, recovered),
+                              email_list=args.email_list):
                     state['last_mail_epoch'] = now
                     pending = None
 
