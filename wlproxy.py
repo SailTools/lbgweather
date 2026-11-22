@@ -14,6 +14,7 @@ unexpected failure exits the process for the scheduler to restart it.
 import argparse
 import collections
 import json
+import queue
 import os
 import socket
 import sys
@@ -22,9 +23,10 @@ import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from davis_protocol import LOOP_SIZE, crc_ok, decode_loop, mph_to_kt  # noqa: E402
+from davis_protocol import (LOOP_SIZE, crc_ok, decode_loop, mph_to_kt,  # noqa: E402
+                            observation_from_loop)
 
-VERSION = 'wlproxy-0.4'
+VERSION = 'wlproxy-0.5'
 SUMMARY_S = 60
 HEARTBEAT_S = 15
 REOPEN_BACKOFF = (1, 2, 5, 10, 30)
@@ -35,6 +37,12 @@ CLIENT_SEND_TIMEOUT_S = 5
 CONSOLE_SILENT_S = 60
 BIND_RETRY_S = 5
 CONNECT_LOG_PER_PERIOD = 5
+# spooling: one observation per WeatherLink poll, at most this often
+EMIT_MIN_S = 45
+# LOOP1 and LOOP2 from one poll arrive a second or so apart
+PAIR_WINDOW_S = 15
+# a wall-clock step bigger than this between emits means a clock correction
+CLOCK_JUMP_S = 30
 
 
 def _stderr(line):
@@ -80,6 +88,13 @@ def hangup(sock):
         sock.close()
     except OSError:
         pass
+
+
+def tz_suffix(epoch):
+    off = time.localtime(epoch).tm_gmtoff
+    sign = '+' if off >= 0 else '-'
+    off = abs(off)
+    return '%s%02d:%02d' % (sign, off // 3600, (off % 3600) // 60)
 
 
 def describe(chunk):
@@ -173,7 +188,8 @@ class Client:
 
 class Proxy:
     def __init__(self, port_name, baud, bind, tcp_port, log,
-                 heartbeat=None, capture=None, open_serial=None):
+                 heartbeat=None, capture=None, open_serial=None,
+                 spool=None):
         self.port_name = port_name
         self.baud = baud
         self.bind = bind
@@ -199,6 +215,11 @@ class Proxy:
         self._seen = set()
         self.listener = None
         self.threads = []
+        self.spool = spool
+        self.emit_q = queue.Queue(maxsize=20)
+        self.last_emit_t = 0.0
+        self.last_spooled_t = 0.0
+        self._clock_offset = None
 
     def count(self, key, n=1):
         with self.stats_lock:
@@ -275,6 +296,48 @@ class Proxy:
                 self.latest[pkt['kind']] = pkt
                 self.latest_t[pkt['kind']] = now
                 self.count(pkt['kind'])
+                if pkt['kind'] == 'loop2':
+                    self._queue_obs(now)
+
+    def _queue_obs(self, now):
+        """Hand a LOOP1/LOOP2 pair to the spool writer; never blocks."""
+        if self.spool is None or now - self.last_emit_t < EMIT_MIN_S:
+            return
+        if not self.latest['loop1'] or now - self.latest_t['loop1'] > PAIR_WINDOW_S:
+            return
+        self.last_emit_t = now
+        item = (self.latest['loop1'], self.latest['loop2'], time.time(), now)
+        try:
+            self.emit_q.put_nowait(item)
+        except queue.Full:
+            self.count('emit_dropped')
+
+    def _spool_loop(self):
+        while not self.stop.is_set():
+            try:
+                loop1, loop2, wall, mono = self.emit_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            offset = wall - mono
+            prev, self._clock_offset = self._clock_offset, offset
+            if prev is not None and abs(offset - prev) > CLOCK_JUMP_S:
+                self.log('wall clock stepped %+.0fs; skipping one observation'
+                         % (offset - prev))
+                continue
+            obs = observation_from_loop(loop1, loop2)
+            obs['obs_ts'] = (time.strftime('%Y-%m-%dT%H:%M:%S',
+                                           time.localtime(wall)) + tz_suffix(wall))
+            try:
+                self.spool.append([obs], collector={
+                    'version': VERSION, 'source': 'wlproxy',
+                    'port': self.port_name, 'crc_bad': self.sniffer.bad})
+                self.spool.prune()
+            except Exception as e:
+                self.count('emit_failed')
+                self.log('spool write failed: %s' % e)
+                continue
+            self.count('spooled')
+            self.last_spooled_t = time.monotonic()
 
     def _write_serial(self, client, data):
         """Write client bytes if client still owns the session."""
@@ -450,6 +513,8 @@ class Proxy:
                'console_age_s': self.console_age(),
                'epoch': int(time.time()),
                'wall': time.strftime('%Y-%m-%dT%H:%M:%S'),
+               'spool_age_s': (int(time.monotonic() - self.last_spooled_t)
+                               if self.last_spooled_t else None),
                'totals': totals, 'wind': self.wind_now()}
         tmp = self.heartbeat + '.tmp'
         try:
@@ -488,7 +553,10 @@ class Proxy:
         self.tcp_port = self.listener.getsockname()[1]
         self.log('%s listening on %s:%d for %s'
                  % (VERSION, self.bind, self.tcp_port, self.port_name))
-        for fn in (self._serial_loop, self._accept_loop):
+        fns = [self._serial_loop, self._accept_loop]
+        if self.spool is not None:
+            fns.append(self._spool_loop)
+        for fn in fns:
             t = threading.Thread(target=self._guard, args=(fn,), daemon=True,
                                  name=fn.__name__)
             t.start()
@@ -532,12 +600,22 @@ def main(argv=None):
     p.add_argument('--capture', default=None,
                    help='raw hex transcript of both directions')
     p.add_argument('--capture-mb', type=float, default=20)
+    p.add_argument('--spool', default=None,
+                   help='write one observation per WeatherLink poll here')
     p.add_argument('--quiet', action='store_true')
     args = p.parse_args(argv)
 
     log = make_logger(args.log, args.quiet)
+    spool = None
+    if args.spool:
+        # forwarding matters more than spooling: carry on without it
+        try:
+            from spool import Spool
+            spool = Spool(args.spool, log=log)
+        except Exception as e:
+            log('spool disabled: %s' % e)
     proxy = Proxy(args.port, args.baud, args.bind, args.tcp_port, log,
-                  heartbeat=args.heartbeat,
+                  heartbeat=args.heartbeat, spool=spool,
                   capture=Capture(args.capture, int(args.capture_mb * 1e6), log))
     rc = 0
     try:

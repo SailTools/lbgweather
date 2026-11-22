@@ -8,10 +8,14 @@ decoded on the way past, and clients can come and go. It does NOT prove what
 WeatherLink itself sends; the passthrough log on the box answers that.
 """
 
+import json
 import os
+import re
 import select
+import shutil
 import socket
 import sys
+import tempfile
 import threading
 import time
 import tty
@@ -19,7 +23,10 @@ import tty
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from davis_link import Link  # noqa: E402
 from fakeconsole import FakeConsole, make_archive_record  # noqa: E402
+from spool import Spool  # noqa: E402
 import wlproxy  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 FAILURES = []
 
@@ -110,8 +117,8 @@ class SockPort:
         self.s.close()
 
 
-def start_proxy(path, logs):
-    p = wlproxy.Proxy(path, 19200, '127.0.0.1', 0, logs.append)
+def start_proxy(path, logs, spool=None):
+    p = wlproxy.Proxy(path, 19200, '127.0.0.1', 0, logs.append, spool=spool)
     p.start()
     deadline = time.time() + 3
     while p.serial is None and time.time() < deadline:
@@ -168,7 +175,10 @@ def test_passthrough():
     recs = [make_archive_record(2026, 11, 22, 10, m) for m in (0, 30)]
     pc = PtyConsole(archive_records=recs)
     logs = []
-    proxy = start_proxy(pc.path, logs)
+    spooldir = tempfile.mkdtemp(prefix='wlproxy-spool-',
+                                dir=os.path.join(HERE, '__pycache__'))
+    sp_obj = Spool(spooldir)
+    proxy = start_proxy(pc.path, logs, spool=sp_obj)
     check(proxy.serial is not None, 'proxy opened the serial port')
     try:
         sp = SockPort(proxy.tcp_port)
@@ -179,6 +189,19 @@ def test_passthrough():
               'LPS 3 4 returns four valid packets to the client')
         check(wait_for(lambda: proxy.totals['loop2'] >= 2),
               'proxy decoded the LOOPs on the way past')
+        check(wait_for(lambda: proxy.totals['spooled'] == 1),
+              'one observation spooled for the poll (EMIT_MIN_S limits it)')
+        entries = sorted(f for f in os.listdir(spooldir) if f.endswith('.json')
+                         and f[0].isdigit())
+        doc = json.load(open(os.path.join(spooldir, entries[0]))) if entries else {}
+        obs = (doc.get('obs') or [{}])[0]
+        check(obs.get('wind_gust_kt') is not None and obs.get('wind_avg_kt') is not None,
+              'spooled observation carries wind, average and gust')
+        check(re.match(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$',
+                       obs.get('obs_ts', '')) is not None,
+              'obs_ts is local time with offset: %s' % obs.get('obs_ts'))
+        check(doc.get('collector', {}).get('source') == 'wlproxy',
+              'collector identifies itself as wlproxy')
         w = proxy.wind_now()
         check(w is not None and w['gust_kt'] is not None,
               'wind_now reports wind and gust: %s' % (w,))
@@ -214,6 +237,7 @@ def test_passthrough():
     finally:
         proxy.shutdown()
         pc.close()
+        shutil.rmtree(spooldir, ignore_errors=True)
 
 
 def test_no_port():
