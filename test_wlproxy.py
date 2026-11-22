@@ -196,12 +196,18 @@ def test_passthrough():
         sp2 = SockPort(proxy.tcp_port)
         check(Link(sp2).wake() is True, 'a reconnecting client works')
         sp3 = SockPort(proxy.tcp_port)
+        sp3.s.settimeout(0.3)
+        check(sp3.read(64) == b'', 'a new client gets nothing before it speaks')
+        sp3.s.settimeout(1.0)
         check(Link(sp3).wake() is True, 'a second client replaces the first')
         check(wait_for(lambda: closed(sp2)),
               'and the first is disconnected')
         before = len(pc.received)
-        time.sleep(0.3)
+        time.sleep(1.0)
         check(len(pc.received) == before, 'idle proxy sends nothing')
+        allsent = bytes(sp.sent + sp2.sent + sp3.sent)
+        check(wait_for(lambda: bytes(pc.received) == allsent),
+              'across all sessions the console got exactly the clients\' bytes')
         sp3.close()
     finally:
         proxy.shutdown()
@@ -223,10 +229,175 @@ def test_no_port():
         p.shutdown()
 
 
+class FakeSerial:
+    """Minimal serial stand-in for failure injection."""
+
+    def __init__(self, read_exc=None, write_exc=None, reply=b''):
+        self.read_exc = read_exc
+        self.write_exc = write_exc
+        self.reply = bytearray(reply)
+        self.written = bytearray()
+        self.closed = False
+        self.in_waiting = 0
+
+    def read(self, n=1):
+        if self.closed:
+            raise OSError('closed')
+        if self.read_exc:
+            raise self.read_exc
+        time.sleep(0.01)
+        out = bytes(self.reply[:n])
+        del self.reply[:n]
+        return out
+
+    def write(self, data):
+        if self.write_exc:
+            raise self.write_exc
+        self.written.extend(data)
+        return len(data)
+
+    def close(self):
+        self.closed = True
+
+
+def fake_proxy(factory, logs):
+    p = wlproxy.Proxy('FAKE', 19200, '127.0.0.1', 0, logs.append,
+                      open_serial=factory)
+    p.fatal_called = False
+
+    def fatal():
+        p.fatal_called = True
+    p._fatal = fatal
+    p.start()
+    return p
+
+
+def test_read_failure_backoff():
+    print('\n== read failure backoff ==')
+    opens = []
+
+    def factory():
+        opens.append(time.time())
+        return FakeSerial(read_exc=OSError('ClearCommError failed'))
+    logs = []
+    p = fake_proxy(factory, logs)
+    time.sleep(2.0)
+    p.shutdown()
+    check(1 < len(opens) <= 3, 'a port that opens but cannot read backs off '
+          '(%d opens in 2s)' % len(opens))
+
+
+def test_write_failure_reopens():
+    print('\n== write failure ==')
+    made = []
+
+    def factory():
+        made.append(FakeSerial(write_exc=OSError('write timeout')
+                               if not made else None))
+        return made[-1]
+    logs = []
+    p = fake_proxy(factory, logs)
+    try:
+        wait_for(lambda: p.serial is not None)
+        sp = SockPort(p.tcp_port)
+        sp.write(b'TEST\n')
+        check(wait_for(lambda: closed(sp)), 'client dropped on a write failure')
+        check(wait_for(lambda: len(made) == 2 and p.serial is made[1], 5),
+              'and the serial port is reopened')
+        check(made[0].closed, 'old handle closed')
+        sp2 = SockPort(p.tcp_port)
+        sp2.write(b'TEST\n')
+        check(wait_for(lambda: made[1].written == b'TEST\n'),
+              'the next client writes to the new handle')
+        sp2.close()
+    finally:
+        p.shutdown()
+
+
+def test_silent_console():
+    print('\n== silent console ==')
+    made = []
+
+    def factory():
+        made.append(FakeSerial())
+        return made[-1]
+    old = wlproxy.CONSOLE_SILENT_S
+    wlproxy.CONSOLE_SILENT_S = 0.5
+    logs = []
+    p = fake_proxy(factory, logs)
+    try:
+        wait_for(lambda: p.serial is not None)
+        sp = SockPort(p.tcp_port)
+        for _ in range(8):
+            try:
+                sp.write(b'\n')
+            except OSError:
+                break               # dropped by the reopen, as intended
+            time.sleep(0.15)
+        check(wait_for(lambda: len(made) >= 2, 5),
+              'host talking to a silent console forces a reopen')
+        check(made[0].closed, 'and the dead handle is closed')
+        sp.close()
+    finally:
+        wlproxy.CONSOLE_SILENT_S = old
+        p.shutdown()
+
+
+def test_worker_death_is_fatal():
+    print('\n== worker death ==')
+
+    def factory():
+        return FakeSerial(reply=b'LOO' + b'x' * 200)
+    logs = []
+    p = fake_proxy(factory, logs)
+    try:
+        def boom(data):
+            raise RuntimeError('injected')
+        p.sniffer.feed = boom
+        check(wait_for(lambda: p.fatal_called), 'an exception in a worker is fatal')
+        check(any('FATAL' in m and 'injected' in m for m in logs),
+              'and the traceback is logged')
+    finally:
+        p.shutdown()
+
+
+def test_capture():
+    print('\n== capture ==')
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), '__pycache__')
+    path = os.path.join(d, 'wlproxy-capture-test.txt')
+    if os.path.exists(path):
+        os.remove(path)
+    logs = []
+    errs = []
+    for _ in range(50):
+        c = wlproxy.Capture(path, 2000, logs.append)
+
+        def hammer():
+            try:
+                for _ in range(200):
+                    c.write('H', b'x' * 10)
+            except Exception as e:
+                errs.append(e)
+        ts = [threading.Thread(target=hammer) for _ in range(2)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+    os.remove(path)
+    check(not errs, 'two writers racing the size limit never raise')
+    bad = wlproxy.Capture('/nonexistent/dir/cap.txt', 1000, logs.append)
+    bad.write('H', b'x')
+    check(any('capture disabled' in m for m in logs),
+          'an unwritable capture path disables capture instead of raising')
+
+
 def main():
     test_sniffer()
     test_passthrough()
     test_no_port()
+    test_read_failure_backoff()
+    test_write_failure_reopens()
+    test_silent_console()
+    test_worker_death_is_fatal()
+    test_capture()
     print('\n%d failures' % len(FAILURES))
     return 1 if FAILURES else 0
 

@@ -7,8 +7,8 @@ that socket, and forwards bytes both ways untouched. LOOP packets WeatherLink
 asks for are decoded on the way past.
 
 PASSTHROUGH ONLY: nothing here ever writes to the console except bytes the
-client sent. If this process dies WeatherLink loses the console, so it must
-stay simple.
+client sent. If this process dies WeatherLink loses the console, so any
+unexpected failure exits the process for the scheduler to restart it.
 """
 
 import argparse
@@ -19,15 +19,22 @@ import socket
 import sys
 import threading
 import time
+import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from davis_protocol import LOOP_SIZE, crc_ok, decode_loop, mph_to_kt  # noqa: E402
 
-VERSION = 'wlproxy-0.1'
+VERSION = 'wlproxy-0.2'
 SUMMARY_S = 60
 HEARTBEAT_S = 15
 REOPEN_BACKOFF = (1, 2, 5, 10, 30)
 LOOP_FRESH_S = 30
+SERIAL_WRITE_TIMEOUT_S = 2
+CLIENT_SEND_TIMEOUT_S = 5
+# host talking but console silent this long: reopen the port
+CONSOLE_SILENT_S = 60
+BIND_RETRY_S = 5
+CONNECT_LOG_PER_PERIOD = 5
 
 
 def _stderr(line):
@@ -116,25 +123,52 @@ class Sniffer:
 
 
 class Capture:
-    """Optional raw transcript, bounded in size."""
+    """Optional raw transcript, bounded in size. Never raises."""
 
-    def __init__(self, path, max_bytes):
-        self.f = open(path, 'a') if path else None
-        self.left = max_bytes
+    def __init__(self, path, max_bytes, log=None):
+        self.log = log or (lambda m: None)
         self.lock = threading.Lock()
+        self.left = max_bytes
+        self.f = None
+        if path:
+            try:
+                self.f = open(path, 'a')
+            except OSError as e:
+                self.log('capture disabled: %s' % e)
 
     def write(self, direction, data):
-        if not self.f or self.left <= 0:
+        if self.f is None:
             return
         line = '%.3f %s %s\n' % (time.time(), direction, data.hex())
         with self.lock:
-            self.f.write(line)
-            self.f.flush()
-            self.left -= len(line)
-            if self.left <= 0:
-                self.f.write('# capture limit reached\n')
-                self.f.close()
-                self.f = None
+            if self.f is None:
+                return
+            try:
+                self.f.write(line)
+                self.f.flush()
+                self.left -= len(line)
+                if self.left <= 0:
+                    self.f.write('# capture limit reached\n')
+                    self._close('capture limit reached')
+            except (OSError, ValueError) as e:
+                self._close('capture disabled: %s' % e)
+
+    def _close(self, why):
+        f, self.f = self.f, None
+        try:
+            f.close()
+        except (OSError, ValueError):
+            pass
+        self.log(why)
+
+
+class Client:
+    def __init__(self, sock, addr):
+        self.sock = sock
+        self.addr = addr
+        # console bytes go to a new client only once it has spoken, so the
+        # tail of a reply to the previous client isn't handed to it
+        self.live = False
 
 
 class Proxy:
@@ -148,19 +182,28 @@ class Proxy:
         self.heartbeat = heartbeat
         self.capture = capture or Capture(None, 0)
         self._open_serial = open_serial or self._pyserial_open
+        # lock order: serial_lock before client_lock
         self.serial = None
+        self.serial_lock = threading.Lock()
         self.client = None
         self.client_lock = threading.Lock()
-        self.serial_wlock = threading.Lock()
+        self.stats_lock = threading.Lock()
         self.stop = threading.Event()
         self.sniffer = Sniffer()
         self.latest = {'loop1': None, 'loop2': None}
         self.latest_t = {'loop1': 0.0, 'loop2': 0.0}
+        self.last_console_t = 0.0
+        self.last_host_t = 0.0
         self.totals = collections.Counter()
         self._period = collections.Counter()
         self._seen = set()
         self.listener = None
         self.threads = []
+
+    def count(self, key, n=1):
+        with self.stats_lock:
+            self.totals[key] += n
+            self._period[key] += n
 
     # ---------------------------------------------------------------- serial
 
@@ -168,72 +211,103 @@ class Proxy:
         import serial
         # timeout set once: reassigning it flushes the PL2303 receive buffer
         return serial.Serial(port=self.port_name, baudrate=self.baud,
-                             bytesize=8, parity='N', stopbits=1, timeout=0.05)
+                             bytesize=8, parity='N', stopbits=1, timeout=0.05,
+                             write_timeout=SERIAL_WRITE_TIMEOUT_S)
+
+    def _invalidate(self, s, why):
+        """Close serial handle s if it is still current. Safe from any thread."""
+        try:
+            s.cancel_write()            # unblock a writer stuck on a dead port
+        except Exception:
+            pass
+        with self.serial_lock:
+            if self.serial is not s:
+                return
+            self.serial = None
+        self.log('closing %s: %s' % (self.port_name, why))
+        try:
+            s.close()
+        except Exception:
+            pass
+        self._drop_client('console unavailable')
 
     def _serial_loop(self):
         tries = 0
         while not self.stop.is_set():
-            if self.serial is None:
+            s = self.serial
+            if s is None:
+                if tries:
+                    delay = REOPEN_BACKOFF[min(tries - 1, len(REOPEN_BACKOFF) - 1)]
+                    if self.stop.wait(delay):
+                        return
                 try:
-                    self.serial = self._open_serial()
-                    self.log('opened %s at %d' % (self.port_name, self.baud))
-                    tries = 0
+                    s = self._open_serial()
                 except Exception as e:
-                    delay = REOPEN_BACKOFF[min(tries, len(REOPEN_BACKOFF) - 1)]
-                    if tries == 0 or delay == REOPEN_BACKOFF[-1]:
+                    if tries == 0 or tries % 10 == 0:
                         self.log('cannot open %s: %s' % (self.port_name, e))
                     tries += 1
-                    self.stop.wait(delay)
                     continue
+                with self.serial_lock:
+                    self.serial = s
+                self.last_console_t = self.last_host_t = time.monotonic()
+                self.log('opened %s at %d' % (self.port_name, self.baud))
+                tries += 1              # reset only once data arrives
             try:
-                n = getattr(self.serial, 'in_waiting', 0) or 1
-                data = self.serial.read(n)
+                n = getattr(s, 'in_waiting', 0) or 1
+                data = s.read(n)
             except Exception as e:
-                self.log('serial read failed: %s' % e)
-                self._close_serial()
-                self._drop_client('serial failed')
+                self._invalidate(s, 'read failed: %s' % e)
                 continue
+            now = time.monotonic()
             if not data:
+                if (self.last_host_t - self.last_console_t > CONSOLE_SILENT_S
+                        and now - self.last_console_t > CONSOLE_SILENT_S):
+                    self._invalidate(s, 'console silent %ds while host talks'
+                                     % (now - self.last_console_t))
                 continue
-            self.capture.write('C', data)
-            self.totals['console_bytes'] += len(data)
+            tries = 0
+            self.last_console_t = now
             self._send_client(data)
+            # diagnostics after forwarding
+            self.capture.write('C', data)
+            self.count('console_bytes', len(data))
             for pkt in self.sniffer.feed(data):
                 self.latest[pkt['kind']] = pkt
-                self.latest_t[pkt['kind']] = time.monotonic()
-                self.totals[pkt['kind']] += 1
-                self._period[pkt['kind']] += 1
+                self.latest_t[pkt['kind']] = now
+                self.count(pkt['kind'])
 
-    def _close_serial(self):
-        s, self.serial = self.serial, None
-        if s is not None:
-            try:
-                s.close()
-            except Exception:
-                pass
-
-    def _write_serial(self, data):
-        with self.serial_wlock:
+    def _write_serial(self, client, data):
+        """Write client bytes if client still owns the session."""
+        failed = None
+        with self.serial_lock:
+            if self.client is not client:
+                return False
             s = self.serial
             if s is None:
                 return False
+            client.live = True          # before the write: replies are fast
             try:
-                s.write(data)
-                return True
+                n = s.write(data)
+                if n is not None and n != len(data):
+                    failed = 'short write %d of %d' % (n, len(data))
             except Exception as e:
-                self.log('serial write failed: %s' % e)
-                return False
+                failed = 'write failed: %s' % e
+            if not failed:
+                return True
+        self._invalidate(s, failed)
+        return False
 
     # ---------------------------------------------------------------- client
 
     def _send_client(self, data):
         with self.client_lock:
             c = self.client
-        if c is None:
+        if c is None or not c.live:
             return
         try:
-            c.sendall(data)
+            c.sock.sendall(data)
         except OSError as e:
+            # includes socket.timeout: a client that stops reading
             self._drop_client('send failed: %s' % e, only=c)
 
     def _drop_client(self, why, only=None):
@@ -242,35 +316,47 @@ class Proxy:
             if c is None or (only is not None and c is not only):
                 return
             self.client = None
-        self.log('client dropped: %s' % why)
-        hangup(c)
+        self.count('drops')
+        self._log_conn('client dropped: %s' % why)
+        hangup(c.sock)
 
-    def _client_loop(self, conn):
+    def _client_loop(self, client):
         while not self.stop.is_set():
             try:
-                data = conn.recv(4096)
+                data = client.sock.recv(4096)
+            except socket.timeout:
+                continue
             except OSError:
                 data = b''
             if not data:
-                self._drop_client('closed by client', only=conn)
+                self._drop_client('closed by client', only=client)
                 return
-            with self.client_lock:
-                if self.client is not conn:
-                    return
+            if not self._write_serial(client, data):
+                if self.client is client:
+                    self._drop_client('console unavailable', only=client)
+                return
+            self.last_host_t = time.monotonic()
             self.capture.write('H', data)
-            self.totals['host_bytes'] += len(data)
+            self.count('host_bytes', len(data))
             self._note_host(data)
-            if not self._write_serial(data):
-                self._drop_client('console unavailable', only=conn)
-                return
 
     def _note_host(self, data):
         d = describe(data)
         key = d if len(d) <= 40 else d[:40] + '...'
-        self._period['cmd ' + key] += 1
-        if key not in self._seen:
+        self.count('cmd ' + key)
+        with self.stats_lock:
+            new = key not in self._seen
             self._seen.add(key)
+        if new:
             self.log('host: %s' % d[:200])
+
+    def _log_conn(self, msg):
+        # WeatherLink may reconnect per poll; don't let that flood the log
+        with self.stats_lock:
+            self._period['conn_logs'] += 1
+            quiet = self._period['conn_logs'] > CONNECT_LOG_PER_PERIOD
+        if not quiet:
+            self.log(msg)
 
     def _accept_loop(self):
         while not self.stop.is_set():
@@ -281,20 +367,44 @@ class Proxy:
             except OSError:
                 if self.stop.is_set():
                     return
+                time.sleep(0.1)
                 continue
-            conn.settimeout(None)
-            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            with self.client_lock:
-                old, self.client = self.client, conn
+            try:
+                conn.settimeout(CLIENT_SEND_TIMEOUT_S)
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                client = Client(conn, addr)
+                with self.serial_lock:      # no client write in flight
+                    with self.client_lock:
+                        old, self.client = self.client, client
+                t = threading.Thread(target=self._guard,
+                                     args=(self._client_loop, client),
+                                     daemon=True)
+                t.start()
+            except Exception as e:
+                self.log('accept setup failed: %s' % e)
+                with self.client_lock:
+                    if self.client is not None and self.client.sock is conn:
+                        self.client = None
+                hangup(conn)
+                continue
+            self.count('connects')
             if old is not None:
-                self.log('new client %s:%d replaces the old one' % addr)
-                hangup(old)
+                self._log_conn('new client %s:%d replaces the old one' % addr)
+                hangup(old.sock)
             else:
-                self.log('client connected from %s:%d' % addr)
-            self.totals['connects'] += 1
-            t = threading.Thread(target=self._client_loop, args=(conn,),
-                                 daemon=True)
-            t.start()
+                self._log_conn('client connected from %s:%d' % addr)
+
+    def _guard(self, fn, *args):
+        """Any exception in a worker is fatal: log it and exit."""
+        try:
+            fn(*args)
+        except Exception:
+            self.log('FATAL in %s:\n%s' % (fn.__name__, traceback.format_exc()))
+            self._fatal()
+
+    def _fatal(self):
+        self.write_heartbeat('dead')
+        os._exit(2)
 
     # ------------------------------------------------------------- reporting
 
@@ -312,22 +422,34 @@ class Proxy:
                 if 'loop2' in fresh else None}
 
     def _summary(self):
-        p, self._period = self._period, collections.Counter()
+        with self.stats_lock:
+            p, self._period = dict(self._period), collections.Counter()
+            self._seen.clear()
         cmds = sorted((k[4:], v) for k, v in p.items() if k.startswith('cmd '))
-        self._seen.clear()
-        self.log('summary: client=%s loop1=%d loop2=%d crcbad=%d cmds=%s wind=%s'
-                 % ('yes' if self.client else 'no', p['loop1'], p['loop2'],
-                    self.sniffer.bad, dict(cmds), self.wind_now()))
+        self.log('summary: client=%s connects=%d drops=%d loop1=%d loop2=%d '
+                 'crcbad=%d console_age=%s cmds=%s wind=%s'
+                 % ('yes' if self.client else 'no', p.get('connects', 0),
+                    p.get('drops', 0), p.get('loop1', 0), p.get('loop2', 0),
+                    self.sniffer.bad, self.console_age(), dict(cmds),
+                    self.wind_now()))
 
-    def _beat(self):
+    def console_age(self):
+        if not self.last_console_t:
+            return None
+        return int(time.monotonic() - self.last_console_t)
+
+    def write_heartbeat(self, state=None):
         if not self.heartbeat:
             return
+        with self.stats_lock:
+            totals = dict(self.totals)
         doc = {'pid': os.getpid(), 'version': VERSION,
-               'state': 'ok' if self.serial else 'no_port',
+               'state': state or ('ok' if self.serial else 'no_port'),
                'client': self.client is not None,
+               'console_age_s': self.console_age(),
                'epoch': int(time.time()),
                'wall': time.strftime('%Y-%m-%dT%H:%M:%S'),
-               'totals': dict(self.totals), 'wind': self.wind_now()}
+               'totals': totals, 'wind': self.wind_now()}
         tmp = self.heartbeat + '.tmp'
         try:
             with open(tmp, 'w') as f:
@@ -338,25 +460,47 @@ class Proxy:
 
     # ------------------------------------------------------------- lifecycle
 
+    def _bind(self):
+        while not self.stop.is_set():
+            ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                if os.name == 'nt':
+                    ls.setsockopt(socket.SOL_SOCKET,
+                                  socket.SO_EXCLUSIVEADDRUSE, 1)
+                else:
+                    ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                ls.bind((self.bind, self.tcp_port))
+                ls.listen(2)
+                ls.settimeout(0.5)
+                return ls
+            except OSError as e:
+                ls.close()
+                self.log('cannot listen on %s:%d: %s; retrying'
+                         % (self.bind, self.tcp_port, e))
+                self.stop.wait(BIND_RETRY_S)
+        return None
+
     def start(self):
-        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        if os.name != 'nt':
-            self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.listener.bind((self.bind, self.tcp_port))
-        self.listener.listen(2)
-        self.listener.settimeout(0.5)
+        self.listener = self._bind()
+        if self.listener is None:
+            return
         self.tcp_port = self.listener.getsockname()[1]
         self.log('%s listening on %s:%d for %s'
                  % (VERSION, self.bind, self.tcp_port, self.port_name))
         for fn in (self._serial_loop, self._accept_loop):
-            t = threading.Thread(target=fn, daemon=True)
+            t = threading.Thread(target=self._guard, args=(fn,), daemon=True,
+                                 name=fn.__name__)
             t.start()
             self.threads.append(t)
 
     def run_forever(self):
         next_sum = time.monotonic() + SUMMARY_S
         while not self.stop.is_set():
-            self._beat()
+            dead = [t.name for t in self.threads if not t.is_alive()]
+            if dead:
+                self.log('FATAL: worker thread(s) gone: %s' % dead)
+                self._fatal()
+            self.write_heartbeat()
             self.stop.wait(HEARTBEAT_S)
             if time.monotonic() >= next_sum:
                 self._summary()
@@ -371,7 +515,9 @@ class Proxy:
         self._drop_client('shutdown')
         for t in self.threads:
             t.join(2)
-        self._close_serial()
+        s = self.serial
+        if s is not None:
+            self._invalidate(s, 'shutdown')
 
 
 def main(argv=None):
@@ -391,16 +537,21 @@ def main(argv=None):
     log = make_logger(args.log, args.quiet)
     proxy = Proxy(args.port, args.baud, args.bind, args.tcp_port, log,
                   heartbeat=args.heartbeat,
-                  capture=Capture(args.capture, int(args.capture_mb * 1e6)))
+                  capture=Capture(args.capture, int(args.capture_mb * 1e6), log))
+    rc = 0
     try:
         proxy.start()
         proxy.run_forever()
     except KeyboardInterrupt:
         pass
+    except Exception:
+        log('FATAL in main:\n%s' % traceback.format_exc())
+        rc = 2
     finally:
         proxy.shutdown()
+        proxy.write_heartbeat('stopped')
         log('stopped')
-    return 0
+    return rc
 
 
 if __name__ == '__main__':
