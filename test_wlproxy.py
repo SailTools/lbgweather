@@ -190,6 +190,8 @@ def test_passthrough():
         check(wait_for(lambda: bytes(pc.received) == bytes(sp.sent)),
               'console received exactly what the client sent, nothing more')
         check(any('LPS 3 4' in m for m in logs), 'host commands are logged')
+        check(not any(k.startswith('cmd ') for k in proxy.totals),
+              'per-command counts stay out of the unbounded totals')
         sp.close()
         check(wait_for(lambda: proxy.client is None), 'client close noticed')
 

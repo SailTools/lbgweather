@@ -24,7 +24,7 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from davis_protocol import LOOP_SIZE, crc_ok, decode_loop, mph_to_kt  # noqa: E402
 
-VERSION = 'wlproxy-0.3'
+VERSION = 'wlproxy-0.4'
 SUMMARY_S = 60
 HEARTBEAT_S = 15
 REOPEN_BACKOFF = (1, 2, 5, 10, 30)
@@ -343,8 +343,9 @@ class Proxy:
     def _note_host(self, data):
         d = describe(data)
         key = d if len(d) <= 40 else d[:40] + '...'
-        self.count('cmd ' + key)
         with self.stats_lock:
+            # period only: DMPAFT stamps make the key set unbounded
+            self._period['cmd ' + key] += 1
             new = key not in self._seen
             self._seen.add(key)
         if new:
