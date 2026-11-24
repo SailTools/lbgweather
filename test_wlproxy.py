@@ -369,6 +369,64 @@ def test_silent_console():
         p.shutdown()
 
 
+def test_device_reset():
+    print('\n== device reset after a long silence ==')
+    made = []
+    resets = []
+
+    def factory():
+        # the console answers once the device has been reset
+        made.append(FakeSerial(reply=b'\n\r' * 50 if resets else b''))
+        return made[-1]
+
+    def reset(port, log):
+        resets.append((time.monotonic(), port))
+        return True
+    saved = (wlproxy.CONSOLE_SILENT_S, wlproxy.DEVICE_RESET_AFTER_S,
+             wlproxy.DEVICE_RESET_MIN_S)
+    wlproxy.CONSOLE_SILENT_S = 0.3
+    wlproxy.DEVICE_RESET_AFTER_S = 1.0
+    wlproxy.DEVICE_RESET_MIN_S = 60
+    logs = []
+    p = wlproxy.Proxy('FAKE', 19200, '127.0.0.1', 0, logs.append,
+                      open_serial=factory, reset_device=reset)
+    p._fatal = lambda: None
+    p.start()
+    try:
+        deadline = time.time() + 15
+        while time.time() < deadline and not resets:
+            try:
+                sp = SockPort(p.tcp_port)
+                sp.write(b'\n')
+                time.sleep(0.2)
+                sp.write(b'\n')
+                sp.close()
+            except OSError:
+                pass
+            time.sleep(0.1)
+        check(len(resets) == 1, 'one device reset after silence across '
+              'reopens (%d resets, %d opens)' % (len(resets), len(made)))
+        check(not resets or resets[0][1] == 'FAKE', 'for the right port')
+        check(all(m.closed for m in made[:len(made) - 1]),
+              'with the port closed first')
+        check(any('resetting FAKE device' in m for m in logs),
+              'and it is logged')
+        check(p.totals['device_resets'] == 1, 'and counted')
+        # console answering again: no further resets even with the cap lifted
+        wlproxy.DEVICE_RESET_MIN_S = 0
+        sp = SockPort(p.tcp_port)
+        sp.write(b'\n')
+        check(wait_for(lambda: resets and p.last_data_t > resets[0][0], 5),
+              'the console answers on the reopened port')
+        time.sleep(0.5)
+        check(len(resets) == 1, 'no reset once the console answers')
+        sp.close()
+    finally:
+        (wlproxy.CONSOLE_SILENT_S, wlproxy.DEVICE_RESET_AFTER_S,
+         wlproxy.DEVICE_RESET_MIN_S) = saved
+        p.shutdown()
+
+
 def test_worker_death_is_fatal():
     print('\n== worker death ==')
 
@@ -422,6 +480,7 @@ def main():
     test_read_failure_backoff()
     test_write_failure_reopens()
     test_silent_console()
+    test_device_reset()
     test_worker_death_is_fatal()
     test_capture()
     print('\n%d failures' % len(FAILURES))

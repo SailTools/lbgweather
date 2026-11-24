@@ -17,6 +17,7 @@ import json
 import queue
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -26,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from davis_protocol import (LOOP_SIZE, crc_ok, decode_loop, mph_to_kt,  # noqa: E402
                             observation_from_loop)
 
-VERSION = 'wlproxy-0.5'
+VERSION = 'wlproxy-0.6'
 SUMMARY_S = 60
 HEARTBEAT_S = 15
 REOPEN_BACKOFF = (1, 2, 5, 10, 30)
@@ -35,6 +36,10 @@ SERIAL_WRITE_TIMEOUT_S = 2
 CLIENT_SEND_TIMEOUT_S = 5
 # host talking but console silent this long: reopen the port
 CONSOLE_SILENT_S = 60
+# still silent across reopens this long: reset the USB-serial device
+DEVICE_RESET_AFTER_S = 300
+DEVICE_RESET_MIN_S = 1800
+DEVICE_RESET_TIMEOUT_S = 90
 BIND_RETRY_S = 5
 CONNECT_LOG_PER_PERIOD = 5
 # spooling: one observation per WeatherLink poll, at most this often
@@ -88,6 +93,34 @@ def hangup(sock):
         sock.close()
     except OSError:
         pass
+
+
+def windows_device_reset(port_name, log):
+    """Disable and re-enable the PnP device behind port_name (needs admin).
+
+    A wedged PL2303 still opens but never delivers data; reopening the port
+    does not clear it, a device restart does.
+    """
+    ps = ("$d = Get-PnpDevice -Class Ports -PresentOnly | "
+          "Where-Object { $_.FriendlyName -like '*(%s)' }; "
+          "if (-not $d) { exit 3 }; "
+          "Disable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false; "
+          "Start-Sleep 3; "
+          "Enable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false" % port_name)
+    try:
+        r = subprocess.run(['powershell', '-NoProfile', '-NonInteractive',
+                            '-Command', ps], capture_output=True, text=True,
+                           timeout=DEVICE_RESET_TIMEOUT_S,
+                           creationflags=getattr(subprocess,
+                                                 'CREATE_NO_WINDOW', 0))
+    except Exception as e:
+        log('device reset of %s failed: %s' % (port_name, e))
+        return False
+    if r.returncode != 0:
+        log('device reset of %s failed rc=%d: %s'
+            % (port_name, r.returncode, (r.stderr or r.stdout).strip()[:300]))
+        return False
+    return True
 
 
 def tz_suffix(epoch):
@@ -189,7 +222,7 @@ class Client:
 class Proxy:
     def __init__(self, port_name, baud, bind, tcp_port, log,
                  heartbeat=None, capture=None, open_serial=None,
-                 spool=None):
+                 spool=None, reset_device=None):
         self.port_name = port_name
         self.baud = baud
         self.bind = bind
@@ -198,6 +231,12 @@ class Proxy:
         self.heartbeat = heartbeat
         self.capture = capture or Capture(None, 0)
         self._open_serial = open_serial or self._pyserial_open
+        if reset_device is None and sys.platform == 'win32':
+            reset_device = windows_device_reset
+        self._reset_device = reset_device
+        # last console byte; unlike last_console_t, not reset on reopen
+        self.last_data_t = time.monotonic()
+        self.last_reset_t = None
         # lock order: serial_lock before client_lock
         self.serial = None
         self.serial_lock = threading.Lock()
@@ -285,9 +324,10 @@ class Proxy:
                         and now - self.last_console_t > CONSOLE_SILENT_S):
                     self._invalidate(s, 'console silent %ds while host talks'
                                      % (now - self.last_console_t))
+                    self._maybe_reset_device(now)
                 continue
             tries = 0
-            self.last_console_t = now
+            self.last_console_t = self.last_data_t = now
             self._send_client(data)
             # diagnostics after forwarding
             self.capture.write('C', data)
@@ -298,6 +338,20 @@ class Proxy:
                 self.count(pkt['kind'])
                 if pkt['kind'] == 'loop2':
                     self._queue_obs(now)
+
+    def _maybe_reset_device(self, now):
+        """Called with the port closed after a silent-console reopen."""
+        if (self._reset_device is None
+                or now - self.last_data_t < DEVICE_RESET_AFTER_S
+                or (self.last_reset_t is not None
+                    and now - self.last_reset_t < DEVICE_RESET_MIN_S)):
+            return
+        self.last_reset_t = now
+        self.count('device_resets')
+        self.log('console silent %ds across reopens: resetting %s device'
+                 % (now - self.last_data_t, self.port_name))
+        if self._reset_device(self.port_name, self.log):
+            self.log('device reset of %s done' % self.port_name)
 
     def _queue_obs(self, now):
         """Hand a LOOP1/LOOP2 pair to the spool writer; never blocks."""
