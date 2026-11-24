@@ -33,7 +33,8 @@ ExecStart=/usr/bin/python3 /home/lbgweather/lib/cyc/feed_watch.py \
     --warn-age 180 --alarm-age 600 --min-interval 1800 --quiet
 TimeoutStartSec=120
 UMask=0022
-NoNewPrivileges=yes
+# postdrop is setgid; NoNewPrivileges would stop alert mail being queued
+NoNewPrivileges=no
 PrivateTmp=yes
 ProtectSystem=full
 ProtectKernelTunables=yes
