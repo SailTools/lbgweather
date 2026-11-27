@@ -5,6 +5,8 @@ Extracts all location statuses and writes:
   - water_quality.json (all locations with status and comments)
   - yarralumla_bay.html (warning div if Yarralumla Bay is closed)
   - water_quality_reports/ (archive of the linked lab results PDFs)
+  - water_quality_reports/history.jsonl (page table and dates, appended
+    whenever they change)
 
 When data changes, sends an email notification with the differences.
 
@@ -28,6 +30,7 @@ LAST_OUTPUT = "last_water_quality.json"
 YARRALUMLA_OUTPUT = "yarralumla_bay.html"
 EMAIL_LIST_FILE = "notify_emails.txt"
 REPORT_DIR = "water_quality_reports"
+HISTORY_FILE = os.path.join(REPORT_DIR, "history.jsonl")
 
 
 def load_notify_emails():
@@ -95,6 +98,49 @@ def archive_reports(html):
         os.replace(path + '.tmp', path)
         print(f"Archived {path} ({len(resp.content)} bytes)")
     return ok
+
+
+def page_text(html):
+    """Visible page text, whitespace collapsed."""
+    html = re.sub(r'<(script|style)\b.*?</\1>', ' ', html,
+                  flags=re.DOTALL | re.IGNORECASE)
+    return clean_html(html)
+
+
+def page_info(html):
+    """Dates and notice text shown above the table (None if not found)."""
+    text = page_text(html)
+    m = re.search(r'Latest update\s+(\d{1,2} \w+ \d{4})\s*(.{0,3000}?)\s*'
+                  r'(?=On this page|Water Quality Results\s+Results will be published|$)', text)
+    sample = re.search(r'sample date:\s*([^)]{1,60})\)', text, re.IGNORECASE)
+    return {
+        'latest_update': m.group(1) if m else None,
+        'notice': m.group(2) if m else None,
+        'sample_date': sample.group(1).strip() if sample else None,
+    }
+
+
+def record_history(html, locations):
+    """Append the page state to HISTORY_FILE if it differs from the last entry."""
+    entry = dict(page_info(html), locations=locations,
+                 reports=find_report_urls(html))
+    last = None
+    try:
+        with open(HISTORY_FILE) as f:
+            for line in f:
+                if line.strip():
+                    last = json.loads(line)
+    except FileNotFoundError:
+        pass
+    if last is not None:
+        last.pop('seen', None)
+        if last == entry:
+            return
+    os.makedirs(REPORT_DIR, exist_ok=True)
+    with open(HISTORY_FILE, 'a') as f:
+        f.write(json.dumps(dict(seen=datetime.now(timezone.utc).isoformat(),
+                                **entry)) + '\n')
+    print(f"Recorded page change in {HISTORY_FILE}")
 
 
 def clean_html(text):
@@ -355,6 +401,7 @@ def main():
         return 1
 
     write_json_output(locations)
+    record_history(html, locations)
     is_closed = write_yarralumla_output(locations)
     check_and_notify(locations)
 
