@@ -4,6 +4,7 @@
 Extracts all location statuses and writes:
   - water_quality.json (all locations with status and comments)
   - yarralumla_bay.html (warning div if Yarralumla Bay is closed)
+  - water_quality_reports/ (archive of the linked lab results PDFs)
 
 When data changes, sends an email notification with the differences.
 
@@ -12,6 +13,7 @@ Run via cron hourly.
 
 import requests
 import re
+import urllib.parse
 import sys
 import json
 import os
@@ -25,6 +27,7 @@ JSON_OUTPUT = "water_quality.json"
 LAST_OUTPUT = "last_water_quality.json"
 YARRALUMLA_OUTPUT = "yarralumla_bay.html"
 EMAIL_LIST_FILE = "notify_emails.txt"
+REPORT_DIR = "water_quality_reports"
 
 
 def load_notify_emails():
@@ -48,6 +51,50 @@ def fetch_water_quality():
     except Exception as e:
         print(f"Error fetching NCA page: {e}", file=sys.stderr)
         return None
+
+
+def find_report_urls(html):
+    """Return absolute URLs of the linked water quality results PDFs."""
+    urls = []
+    for href, text in re.findall(r'<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+                                 html, re.DOTALL | re.IGNORECASE):
+        name = urllib.parse.unquote(href.rsplit('/', 1)[-1])
+        if (name.lower().endswith('.pdf') and
+                'water quality' in (name + ' ' + clean_html(text)).lower()):
+            url = urllib.parse.urljoin(NCA_URL, href.replace('&amp;', '&'))
+            if url not in urls:
+                urls.append(url)
+    return urls
+
+
+def archive_reports(html):
+    """Download any results PDF not already in REPORT_DIR. Returns False on error."""
+    urls = find_report_urls(html)
+    if not urls:
+        print("No water quality results PDF linked on page", file=sys.stderr)
+        return False
+    os.makedirs(REPORT_DIR, exist_ok=True)
+    ok = True
+    for url in urls:
+        name = urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit('/', 1)[-1])
+        name = re.sub(r'[^A-Za-z0-9._ -]', '_', name).lstrip('.')
+        path = os.path.join(REPORT_DIR, name)
+        if os.path.exists(path):
+            continue
+        try:
+            resp = requests.get(url, timeout=60)
+            resp.raise_for_status()
+            if not resp.content.startswith(b'%PDF'):
+                raise ValueError("not a PDF")
+        except Exception as e:
+            print(f"Error fetching {url}: {e}", file=sys.stderr)
+            ok = False
+            continue
+        with open(path + '.tmp', 'wb') as f:
+            f.write(resp.content)
+        os.replace(path + '.tmp', path)
+        print(f"Archived {path} ({len(resp.content)} bytes)")
+    return ok
 
 
 def clean_html(text):
@@ -318,7 +365,8 @@ def main():
     if is_closed:
         print("Yarralumla Bay is CLOSED")
 
-    return 0
+    # after the status updates, so an archive failure can't hold those up
+    return 0 if archive_reports(html) else 1
 
 
 if __name__ == '__main__':
