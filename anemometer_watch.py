@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Alarm when the anemometer is stuck at zero while the wind is blowing.
+
+The feed watchdog only checks that observations keep arriving. On 28 Nov 2026
+the cups stopped reading in a 46 kt gust and the station logged exactly 0.0 kt
+for 22 hours while the vane kept swinging: a fresh, healthy-looking feed of
+wrong data.
+
+Stuck means, over the last --window seconds of wind_logs/:
+  - enough samples to judge (a stale feed is feed_watch's job, not ours)
+  - every speed and gust reading exactly 0
+  - the vane moved through at least --min-dir-spread degrees (in a real calm
+    the vane sits still)
+  - the BOM forecast averaged at least --min-forecast kt
+
+One mail when it starts, a daily reminder while it lasts, one on recovery.
+"""
+
+import argparse
+import csv
+import os
+import sys
+import time
+from datetime import datetime, timedelta
+
+import feed_watch as fw
+
+WINDOW_S = 7200
+MIN_SAMPLES = 100
+MIN_DIR_SPREAD = 45
+MIN_FORECAST_KT = 8
+
+
+def read_rows(log_dir, now, window, suffix=''):
+    """CSV rows from the last window seconds, oldest first, as dicts."""
+    start = datetime.fromtimestamp(now - window, fw.TZ).replace(tzinfo=None)
+    end = datetime.fromtimestamp(now, fw.TZ).replace(tzinfo=None)
+    rows = []
+    day = start.date()
+    while day <= end.date():
+        path = os.path.join(log_dir, day.strftime('%Y/%m/%d') + suffix + '.csv')
+        try:
+            with open(path, newline='') as f:
+                for r in csv.DictReader(f):
+                    try:
+                        ts = datetime.strptime(r['timestamp'], '%Y-%m-%d %H:%M:%S')
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if start <= ts <= end:
+                        rows.append(r)
+        except OSError:
+            pass
+        day += timedelta(days=1)
+    return rows
+
+
+def num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def dir_spread(dirs):
+    """Smallest arc (degrees) containing all the directions."""
+    d = sorted({x % 360 for x in dirs})
+    if len(d) < 2:
+        return 0
+    gaps = [b - a for a, b in zip(d, d[1:])] + [d[0] + 360 - d[-1]]
+    return 360 - max(gaps)
+
+
+def evaluate(rows, bom_rows, min_samples=MIN_SAMPLES,
+             min_dir_spread=MIN_DIR_SPREAD, min_forecast=MIN_FORECAST_KT):
+    """Return (stuck, problem text, facts dict)."""
+    speeds = [num(r.get('wind_kt')) for r in rows]
+    gusts = [num(r.get('wind_gust_kt')) for r in rows]
+    dirs = [x for x in (num(r.get('wind_dir')) for r in rows) if x is not None]
+    fc = [x for x in (num(r.get('bom_wind_kt')) for r in bom_rows) if x is not None]
+    facts = {
+        'samples': len(rows),
+        'max_speed_kt': max((x for x in speeds + gusts if x is not None), default=None),
+        'dir_spread': round(dir_spread(dirs)),
+        'forecast_kt': round(sum(fc) / len(fc), 1) if fc else None,
+    }
+    stuck = (len(rows) >= min_samples
+             and all(x == 0 for x in speeds + gusts)
+             and facts['dir_spread'] >= min_dir_spread
+             and facts['forecast_kt'] is not None
+             and facts['forecast_kt'] >= min_forecast)
+    problem = None
+    if stuck:
+        problem = ('wind speed has read exactly 0 kt for %d samples while the '
+                   'vane moved through %d&deg; and BOM forecast %.0f kt - the '
+                   'anemometer cups or their cable have probably failed'
+                   % (facts['samples'], facts['dir_spread'], facts['forecast_kt']))
+    return stuck, problem, facts
+
+
+def body_html(problem, facts, window, recovered):
+    if recovered:
+        head = '<h2 style="color:#27ae60;">Anemometer reading again</h2>'
+        text = 'Wind speed readings have resumed (up to %s kt in the last %s).' % (
+            facts['max_speed_kt'], fw.fmt_age(window))
+    else:
+        head = '<h2 style="color:#c0392b;">Anemometer stuck at zero</h2>'
+        text = problem + ' (last %s).' % fw.fmt_age(window)
+    return ('<div style="font-family:sans-serif;max-width:640px;">%s<p>%s</p>'
+            '<p style="font-size:12px;color:#999;"><a href="https://lbgweather.au">'
+            'lbgweather.au</a></p></div>' % (head, text))
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--log-dir', default='wind_logs')
+    p.add_argument('--state', default='anemometer_state.json')
+    p.add_argument('--email-list', default=None)
+    p.add_argument('--window', type=int, default=WINDOW_S)
+    p.add_argument('--min-samples', type=int, default=MIN_SAMPLES)
+    p.add_argument('--min-dir-spread', type=int, default=MIN_DIR_SPREAD)
+    p.add_argument('--min-forecast', type=float, default=MIN_FORECAST_KT)
+    p.add_argument('--now', type=float, default=None, help='for testing')
+    p.add_argument('--no-mail', action='store_true')
+    p.add_argument('--quiet', action='store_true')
+    args = p.parse_args(argv)
+
+    now = args.now if args.now is not None else time.time()
+    rows = read_rows(args.log_dir, now, args.window)
+    bom_rows = read_rows(args.log_dir, now, args.window, '_bom')
+    stuck, problem, facts = evaluate(rows, bom_rows, args.min_samples,
+                                     args.min_dir_spread, args.min_forecast)
+    if not args.quiet:
+        print('anemometer_watch: %s %s' % ('STUCK' if stuck else 'ok', facts))
+
+    state = fw.load_json(args.state, {}) or {}
+    in_episode = bool(state.get('in_episode'))
+    # recovered only once real readings come back, not merely when the
+    # forecast drops or the feed goes stale
+    reading = facts['max_speed_kt'] is not None and facts['max_speed_kt'] > 0
+
+    pending = state.get('pending_mail')
+    if stuck and (not in_episode or
+                  (pending is None and now - state.get('last_mail_epoch', 0) > fw.REMINDER_S)):
+        pending = 'stuck'
+    elif in_episode and reading:
+        pending = 'resolved' if pending == 'stuck' else 'recovered'
+
+    if pending and (pending != state.get('pending_mail')
+                    or now - state.get('last_attempt_epoch', 0) >= fw.RETRY_S):
+        state['last_attempt_epoch'] = now
+        subject = {
+            'stuck': 'lbgweather: anemometer stuck at zero',
+            'recovered': 'lbgweather: anemometer reading again',
+            'resolved': 'lbgweather: anemometer was stuck at zero, now reading again',
+        }[pending]
+        html = body_html(problem, facts, args.window, pending != 'stuck')
+        if args.no_mail:
+            print('anemometer_watch: would mail: %s' % subject)
+            sent = True
+        else:
+            sent = fw.send_email(subject, html, email_list=args.email_list)
+        if sent:
+            state['last_mail_epoch'] = now
+            pending = None
+
+    if stuck:
+        state['in_episode'] = True
+    elif reading:
+        state['in_episode'] = False
+    state['pending_mail'] = pending
+    state['last_check_epoch'] = int(now)
+    state['facts'] = facts
+    fw.save_json_atomic(args.state, state, mode=0o600)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
