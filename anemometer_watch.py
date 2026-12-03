@@ -27,6 +27,7 @@ import feed_watch as fw
 
 WINDOW_S = 7200
 MIN_SAMPLES = 100
+MIN_SPAN_S = 6000
 MIN_DIR_SPREAD = 45
 MIN_FORECAST_KT = 8
 
@@ -70,8 +71,18 @@ def dir_spread(dirs):
     return 360 - max(gaps)
 
 
+def span_s(rows):
+    """Seconds between the first and last row."""
+    try:
+        ts = [datetime.strptime(r['timestamp'], '%Y-%m-%d %H:%M:%S') for r in (rows[0], rows[-1])]
+    except (IndexError, KeyError, ValueError):
+        return 0
+    return (ts[1] - ts[0]).total_seconds()
+
+
 def evaluate(rows, bom_rows, min_samples=MIN_SAMPLES,
-             min_dir_spread=MIN_DIR_SPREAD, min_forecast=MIN_FORECAST_KT):
+             min_dir_spread=MIN_DIR_SPREAD, min_forecast=MIN_FORECAST_KT,
+             min_span=MIN_SPAN_S):
     """Return (stuck, problem text, facts dict)."""
     speeds = [num(r.get('wind_kt')) for r in rows]
     gusts = [num(r.get('wind_gust_kt')) for r in rows]
@@ -83,7 +94,8 @@ def evaluate(rows, bom_rows, min_samples=MIN_SAMPLES,
         'dir_spread': round(dir_spread(dirs)),
         'forecast_kt': round(sum(fc) / len(fc), 1) if fc else None,
     }
-    stuck = (len(rows) >= min_samples
+    # enough samples, and spread over the window (not one burst after a restart)
+    stuck = (len(rows) >= min_samples and span_s(rows) >= min_span
              and all(x == 0 for x in speeds + gusts)
              and facts['dir_spread'] >= min_dir_spread
              and facts['forecast_kt'] is not None
@@ -142,6 +154,9 @@ def main(argv=None):
     if stuck and (not in_episode or
                   (pending is None and now - state.get('last_mail_epoch', 0) > fw.REMINDER_S)):
         pending = 'stuck'
+        # kept with the queued mail: a retry must not depend on the
+        # condition still holding
+        state['pending_problem'] = problem
     elif in_episode and reading:
         pending = 'resolved' if pending == 'stuck' else 'recovered'
 
@@ -153,7 +168,9 @@ def main(argv=None):
             'recovered': 'lbgweather: anemometer reading again',
             'resolved': 'lbgweather: anemometer was stuck at zero, now reading again',
         }[pending]
-        html = body_html(problem, facts, args.window, pending != 'stuck')
+        html = body_html(problem or state.get('pending_problem') or
+                         'wind speed was stuck at exactly 0 kt',
+                         facts, args.window, pending != 'stuck')
         if args.no_mail:
             print('anemometer_watch: would mail: %s' % subject)
             sent = True

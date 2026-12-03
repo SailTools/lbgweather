@@ -113,5 +113,28 @@ class Alerts(unittest.TestCase):
             self.assertGreaterEqual(mails[1][0], 660)
 
 
+    def test_failed_alarm_retry_after_condition_clears(self):
+        # a queued alarm whose condition no longer holds must still be sendable
+        with tempfile.TemporaryDirectory() as d:
+            write_logs(d, T0, 150, 0, [250, 300], 12)
+            st = os.path.join(d, 'st.json')
+            fw.save_json_atomic(st, {'in_episode': True, 'pending_mail': 'stuck',
+                                     'pending_problem': 'stuck text',
+                                     'last_attempt_epoch': 0})
+            write_logs(d, T0 + timedelta(minutes=150), 150, 0, [250, 300], 3)
+            out = self.run_at(d, T0 + timedelta(minutes=299))
+            self.assertIn('stuck at zero', out)
+
+    def test_burst_after_gap_not_enough(self):
+        with tempfile.TemporaryDirectory() as d:
+            write_logs(d, T0 + timedelta(minutes=60), 120, 0, [250, 300], 12)
+            rows = aw.read_rows(d, epoch(T0 + timedelta(minutes=179)), aw.WINDOW_S)
+            self.assertTrue(aw.evaluate(rows, aw.read_rows(d, epoch(T0 + timedelta(minutes=179)),
+                                                           aw.WINDOW_S, '_bom'))[0])
+            # the same samples squeezed into 50 minutes are not two hours of evidence
+            rows = rows[-50:] * 3
+            self.assertFalse(aw.evaluate(rows, [{'bom_wind_kt': '12'}])[0])
+
+
 if __name__ == '__main__':
     unittest.main()
