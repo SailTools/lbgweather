@@ -24,7 +24,9 @@ METRICS = [
     ('alert', 'alert', 'word'),
 ]
 NUM_RE = re.compile(r'^([<>]?)(\d+(?:\.\d+)?)$')
-ALERT_WORDS = {'nil', 'low', 'medium', 'high', 'none'}
+ALERT_WORDS = {'nil', 'low', 'medium', 'high', 'extreme', 'none'}
+# bump when parsing changes, so cached results are re-extracted
+PARSER_VERSION = 4
 # starts of the other row labels, so a row with no values (e.g. turbidity
 # "In Progress") doesn't borrow the numbers of the row next to it
 OTHER_LABELS = ('site', 'sample', 'date', 'weather', 'wind', 'water', 'odour',
@@ -59,38 +61,78 @@ def parse_value(text, kind):
     return int(v) if v.is_integer() and '.' not in m.group(2) else v
 
 
+def to_iso(text):
+    """'9/12/24' or '30/11/2026' (with optional ^) -> 'YYYY-MM-DD', else None."""
+    m = re.match(r'^(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})\^?$', text)
+    if not m:
+        return None
+    y = int(m.group(3))
+    try:
+        return datetime(y + 2000 if y < 100 else y, int(m.group(2)),
+                        int(m.group(1))).strftime('%Y-%m-%d')
+    except ValueError:
+        return None
+
+
 def parse(path):
-    """Return {'sample_date': 'YYYY-MM-DD' or None, 'sites': {code: {key: value}}}."""
+    """Return {'sample_date': 'YYYY-MM-DD' or None, 'sites': {code: {key: value}}}.
+
+    Each site also gets 'sample_date' from its own Sample Date/Time cell; the
+    report date is the earliest of those, then the filename's date. (The
+    filename can be wrong: "..._12122024.pdf" was sampled on 9/12/2024.)
+
+    Tables can continue onto the next page without repeating the row labels
+    (more sites to the right) or the site codes (more rows below), so the last
+    seen columns and row labels carry over between pages.
+    """
     ws = words(path)
-    # the filename always carries it; the table sometimes says "10 & 11/11/2025^"
-    sample_date = None
-    m = re.search(r'(\d{2})(\d{2})(\d{4})(?:_\d+)?\.pdf$', path, re.IGNORECASE)
-    if m:
-        sample_date = '%s-%s-%s' % (m.group(3), m.group(2), m.group(1))
-    else:
-        for (_, _, _, _, t) in ws:
-            m = re.match(r'^(\d{1,2})/(\d{1,2})/(\d{4})$', t)
-            if m:
-                sample_date = datetime(int(m.group(3)), int(m.group(2)),
-                                       int(m.group(1))).strftime('%Y-%m-%d')
-                break
     sites = {}
+    cols = half = left_edge = None
+    label_rows = {}             # result key -> (label y, other label ys, code row y)
+    first_page = {}             # site code -> page its column first appears on
     for page in sorted({w[0] for w in ws}):
         pw = [w for w in ws if w[0] == page]
-        cols = {w[4]: w[1] + w[3] / 2 for w in pw if re.match(r'^LBG\d{3}$', w[4])}
-        if len(cols) < 2:
+        codes = [w for w in pw if re.match(r'^LBG\d{3}$', w[4])]
+        if len({w[4] for w in codes}) < 2:
+            codes = []
+        if codes:
+            cols = {w[4]: w[1] + w[3] / 2 for w in codes}
+            xs = sorted(cols.values())
+            half = min(b - a for a, b in zip(xs, xs[1:])) / 2
+            left_edge = xs[0] - half
+            code_ys = {w[2] for w in codes}
+            code_y = min(code_ys)
+            for w in codes:
+                first_page.setdefault(w[4], page)
+            # per-site sample dates sit just below a row of site codes
+            for w in pw:
+                d = to_iso(w[4])
+                if d and any(0 < w[2] - cy < 40 for cy in code_ys):
+                    cx = w[1] + w[3] / 2
+                    code = min(cols, key=lambda c: abs(cols[c] - cx))
+                    if abs(cols[code] - cx) <= half:
+                        sites.setdefault(code, {}).setdefault('sample_date', d)
+        if cols is None:
             continue
-        xs = sorted(cols.values())
-        half = min(b - a for a, b in zip(xs, xs[1:])) / 2
-        left_edge = xs[0] - half
         for keyword, key, kind in METRICS:
             labels = [w for w in pw if keyword in w[4].lower() and w[1] < left_edge]
-            if not labels:
+            if labels:
+                ly = labels[0][2]
+                others = [w[2] for w in pw if w[1] < left_edge and abs(w[2] - ly) > 3
+                          and (w[4].lower().startswith(OTHER_LABELS)
+                               or any(k in w[4].lower() for k, _, _ in METRICS))]
+                # the first labelled table defines where each row is
+                if codes and key not in label_rows:
+                    label_rows[key] = (ly, others, code_y)
+            elif key in label_rows and codes and not any(
+                    w[1] < left_edge for w in pw if w[4].lower().startswith(OTHER_LABELS)):
+                # continuation to the right: same rows, no label column,
+                # shifted by however far this page's site codes moved
+                ly, others, cy = label_rows[key]
+                shift = code_y - cy
+                ly, others = ly + shift, [o + shift for o in others]
+            else:
                 continue
-            ly = labels[0][2]
-            others = [w[2] for w in pw if w[1] < left_edge and abs(w[2] - ly) > 3
-                      and (w[4].lower().startswith(OTHER_LABELS)
-                           or any(k in w[4].lower() for k, _, _ in METRICS))]
             # value rows: words right of the label column, grouped by line
             rows = {}
             for w in pw:
@@ -108,8 +150,16 @@ def parse(path):
             for w, v in rows[y]:
                 cx = w[1] + w[3] / 2
                 code = min(cols, key=lambda c: abs(cols[c] - cx))
-                if abs(cols[code] - cx) <= half:
+                # a site column repeated in a later table (a page that
+                # continues a different table) must not fill these rows
+                if abs(cols[code] - cx) <= half and (not codes or first_page.get(code) == page):
                     sites.setdefault(code, {}).setdefault(key, v)
+    dates = sorted(s['sample_date'] for s in sites.values() if 'sample_date' in s)
+    sample_date = dates[0] if dates else None
+    if sample_date is None:
+        m = re.search(r'(\d{2})(\d{2})(\d{4})(?:_\d+)?\.pdf$', path, re.IGNORECASE)
+        if m:
+            sample_date = '%s-%s-%s' % (m.group(3), m.group(2), m.group(1))
     return {'sample_date': sample_date, 'sites': sites}
 
 
