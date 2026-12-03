@@ -193,6 +193,9 @@
         .weekly-subscribe { margin-top: 10px; font-size: 13px; color: #7f8c8d; }
         .weekly-subscribe a { color: #3498db; }
         .weekly-subscribe small { color: #95a5a6; }
+        .ics-url { margin-top: 6px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+        .ics-url input { font: 13px monospace; padding: 3px 6px; border: 1px solid #ccc; border-radius: 4px; width: 22em; max-width: 100%; color: #2c3e50; }
+        .ics-url button { font-size: 13px; padding: 3px 10px; border: 1px solid #3498db; border-radius: 4px; background: #fff; color: #3498db; cursor: pointer; }
         .weekly-scroll {
             overflow-x: auto;
             -webkit-overflow-scrolling: touch;
@@ -660,7 +663,33 @@
             <a href="https://calendar.google.com/calendar/r?cid=webcal%3A%2F%2Flbgweather.au%2Fforecast.ics" target="_blank" rel="noopener">Google</a> &middot;
             <a href="forecast.ics">.ics file</a>
             <small>(updated hourly; Google Calendar only refreshes every 8&ndash;24 hours)</small>
+            <div class="ics-url">
+                Calendar URL:
+                <input id="icsUrl" type="text" readonly value="https://lbgweather.au/forecast.ics" aria-label="Calendar subscription URL">
+                <button type="button" id="icsCopy">Copy</button>
+                <small>paste this if your calendar app asks for a URL</small>
+            </div>
         </div>
+        <script>
+        (function () {
+            const input = document.getElementById('icsUrl');
+            const btn = document.getElementById('icsCopy');
+            input.addEventListener('focus', () => input.select());
+            btn.addEventListener('click', async () => {
+                let ok = false;
+                try {
+                    await navigator.clipboard.writeText(input.value);
+                    ok = true;
+                } catch (e) {
+                    // older browsers / no clipboard permission
+                    input.select();
+                    try { ok = document.execCommand('copy'); } catch (e2) {}
+                }
+                btn.textContent = ok ? 'Copied' : 'Select and copy';
+                setTimeout(() => { btn.textContent = 'Copy'; }, 2000);
+            });
+        })();
+        </script>
     </div>
 
     <div id="content" style="display: none;">
