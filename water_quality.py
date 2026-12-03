@@ -62,8 +62,10 @@ def find_report_urls(html):
     for href, text in re.findall(r'<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
                                  html, re.DOTALL | re.IGNORECASE):
         name = urllib.parse.unquote(href.rsplit('/', 1)[-1])
-        if (name.lower().endswith('.pdf') and
-                'water quality' in (name + ' ' + clean_html(text)).lower()):
+        # NCA has used both "Water Quality Results ..." and
+        # "water_quality_results_-_..." filenames
+        words = re.sub(r'[\s_-]+', ' ', name + ' ' + clean_html(text)).lower()
+        if name.lower().endswith('.pdf') and 'water quality' in words:
             url = urllib.parse.urljoin(NCA_URL, href.replace('&amp;', '&'))
             if url not in urls:
                 urls.append(url)
