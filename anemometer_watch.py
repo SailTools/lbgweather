@@ -27,7 +27,8 @@ import feed_watch as fw
 
 WINDOW_S = 7200
 MIN_SAMPLES = 100
-MIN_SPAN_S = 6000
+# the samples must span this fraction of the window
+MIN_SPAN_FRACTION = 5 / 6
 MIN_DIR_SPREAD = 45
 MIN_FORECAST_KT = 8
 
@@ -82,7 +83,7 @@ def span_s(rows):
 
 def evaluate(rows, bom_rows, min_samples=MIN_SAMPLES,
              min_dir_spread=MIN_DIR_SPREAD, min_forecast=MIN_FORECAST_KT,
-             min_span=MIN_SPAN_S):
+             min_span=WINDOW_S * MIN_SPAN_FRACTION):
     """Return (stuck, problem text, facts dict)."""
     speeds = [num(r.get('wind_kt')) for r in rows]
     gusts = [num(r.get('wind_gust_kt')) for r in rows]
@@ -140,7 +141,8 @@ def main(argv=None):
     rows = read_rows(args.log_dir, now, args.window)
     bom_rows = read_rows(args.log_dir, now, args.window, '_bom')
     stuck, problem, facts = evaluate(rows, bom_rows, args.min_samples,
-                                     args.min_dir_spread, args.min_forecast)
+                                     args.min_dir_spread, args.min_forecast,
+                                     args.window * MIN_SPAN_FRACTION)
     if not args.quiet:
         print('anemometer_watch: %s %s' % ('STUCK' if stuck else 'ok', facts))
 

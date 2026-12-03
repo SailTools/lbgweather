@@ -136,5 +136,17 @@ class Alerts(unittest.TestCase):
             self.assertFalse(aw.evaluate(rows, [{'bom_wind_kt': '12'}])[0])
 
 
+    def test_short_window(self):
+        # the span requirement scales with --window
+        with tempfile.TemporaryDirectory() as d:
+            write_logs(d, T0, 70, 0, [250, 300], 12)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                aw.main(['--log-dir', d, '--state', os.path.join(d, 'st.json'),
+                         '--now', str(epoch(T0 + timedelta(minutes=69))), '--no-mail',
+                         '--window', '3600', '--min-samples', '50'])
+            self.assertIn('STUCK', out.getvalue())
+
+
 if __name__ == '__main__':
     unittest.main()
