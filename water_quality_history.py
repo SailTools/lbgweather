@@ -6,8 +6,13 @@ Reads the archived results PDFs (see water_quality.py), takes the daily
 rainfall and maximum temperature from the Open-Meteo archive, and writes a
 self-contained page plus history_data.csv / .json for further analysis.
 
-Rebuilds only when a PDF is newer than the page or the page is a day old,
-so it is cheap to run hourly. --force rebuilds regardless.
+Weather windows run back from each site's own sample date: a site is often
+resampled a day or two after the rest, and the report gives the resample.
+
+Rebuilds only when a PDF or this code is newer than the page or the page is a
+day old, so it is cheap to run hourly. --force rebuilds regardless. Exits
+non-zero if a PDF yields no results or the weather can't be fetched, so the
+hourly cron reports it.
 """
 
 import argparse
@@ -47,30 +52,36 @@ def write_atomic(path, text):
 
 
 def parse_reports(report_dir, cache_path):
-    """{sample_date: {site_code: {metric: value}}}, caching per-PDF results."""
+    """({sample_date: {site_code: {metric: value}}}, [problem PDFs]).
+
+    Per-PDF results are cached, keyed by file and parser version."""
     cache = load_json(cache_path, {})
-    out, fresh = {}, {}
+    out, fresh, problems = {}, {}, []
     for path in sorted(glob.glob(os.path.join(report_dir, '*.pdf'))):
         name = os.path.basename(path)
         st = os.stat(path)
-        key = '%s:%d:%d' % (name, st.st_size, int(st.st_mtime))
+        key = '%s:%d:%d:v%d' % (name, st.st_size, int(st.st_mtime), wq_pdf.PARSER_VERSION)
         r = cache.get(key)
         if r is None:
             try:
                 r = wq_pdf.parse(path)
             except Exception as e:
                 print('cannot parse %s: %s' % (name, e), file=sys.stderr)
+                problems.append(name)
                 continue
         fresh[key] = r
-        if r.get('sample_date'):
-            # a later upload for the same date (e.g. "..._0.pdf") wins
-            out[r['sample_date']] = r['sites']
+        if not r.get('sample_date') or not r.get('sites'):
+            print('no results found in %s' % name, file=sys.stderr)
+            problems.append(name)
+            continue
+        # a later upload for the same date (e.g. "..._0.pdf") wins
+        out[r['sample_date']] = r['sites']
     write_atomic(cache_path, json.dumps(fresh, indent=1, sort_keys=True))
-    return out
+    return out, problems
 
 
 def fetch_weather(start, end, cache_path):
-    """{date: {'rain': mm, 'tmax': C}} from Open-Meteo, falling back to the cache."""
+    """({date: {'rain': mm, 'tmax': C}}, fetched ok), falling back to the cache."""
     cache = load_json(cache_path, {})
     try:
         resp = requests.get(ARCHIVE_URL, timeout=60, params={
@@ -86,40 +97,55 @@ def fetch_weather(start, end, cache_path):
                 cache[day] = {'rain': rain, 'tmax': tmax}
         write_atomic(cache_path, json.dumps(cache, indent=0, sort_keys=True))
     except Exception as e:
-        print('weather fetch failed, using cache: %s' % e, file=sys.stderr)
-    return cache
+        print('weather fetch failed: %s' % e, file=sys.stderr)
+        return cache, False
+    return cache, True
 
 
 def window(weather, d, days):
     """Rain total and max temperature over the days before sample date d."""
-    vals = [weather.get((d - timedelta(days=i)).isoformat()) for i in range(1, days + 1)]
-    vals = [v for v in vals if v]
-    if len(vals) < days:
-        return None, None
-    rain = [v['rain'] for v in vals if v['rain'] is not None]
-    tmax = [v['tmax'] for v in vals if v['tmax'] is not None]
-    return (round(sum(rain), 1) if len(rain) == days else None,
-            max(tmax) if tmax else None)
+    vals = [weather.get((d - timedelta(days=i)).isoformat()) or {}
+            for i in range(1, days + 1)]
+    # only a complete window counts: a partial one understates both
+    rain = [v.get('rain') for v in vals]
+    tmax = [v.get('tmax') for v in vals]
+    return (round(sum(rain), 1) if None not in rain else None,
+            max(tmax) if None not in tmax else None)
+
+
+def weather_cols(weather, d, prefix=''):
+    rain7, tmax7 = window(weather, d, 7)
+    rain3, _ = window(weather, d, 3)
+    return {prefix + 'rain7': rain7, prefix + 'rain3': rain3, prefix + 'tmax7': tmax7}
 
 
 def build_rows(results, weather):
+    """One row per report: report-date weather (for the chart bars), then per
+    site its own sample date, weather before that date and results."""
     rows = []
     for sd in sorted(results):
-        d = date.fromisoformat(sd)
-        rain7, tmax7 = window(weather, d, 7)
-        rain3, _ = window(weather, d, 3)
-        row = {'date': sd, 'rain7': rain7, 'rain3': rain3, 'tmax7': tmax7}
+        row = {'date': sd}
+        row.update(weather_cols(weather, date.fromisoformat(sd)))
         for code, _ in SITES:
-            s = results[sd].get(code, {})
+            s = results[sd].get(code)
+            if not s:
+                continue
+            site_date = s.get('sample_date') or sd
+            row[code + '_date'] = site_date
+            row.update(weather_cols(weather, date.fromisoformat(site_date), code + '_'))
             for m in METRICS:
                 row['%s_%s' % (code, m)] = s.get(m)
         rows.append(row)
     return rows
 
 
+CSV_COLS = ['date', 'rain7', 'rain3', 'tmax7'] + [
+    '%s_%s' % (c, m) for c, _ in SITES
+    for m in ['date', 'rain7', 'rain3', 'tmax7'] + METRICS]
+
+
 def to_csv(rows):
-    cols = ['date', 'rain7', 'rain3', 'tmax7'] + [
-        '%s_%s' % (c, m) for c, _ in SITES for m in METRICS]
+    cols = CSV_COLS
     buf = io.StringIO()
     w = csv.DictWriter(buf, fieldnames=cols)
     w.writeheader()
@@ -135,8 +161,9 @@ def needs_rebuild(report_dir, out):
         return True
     if time.time() - built > REBUILD_AGE_S:
         return True
-    return any(os.path.getmtime(p) > built
-               for p in glob.glob(os.path.join(report_dir, '*.pdf')))
+    inputs = glob.glob(os.path.join(report_dir, '*.pdf')) + [
+        os.path.abspath(__file__), wq_pdf.__file__]
+    return any(os.path.getmtime(p) > built for p in inputs)
 
 
 PAGE = r'''<!DOCTYPE html>
@@ -198,7 +225,8 @@ Updated __UPDATED__.</div>
 
 <div class="card"><h2>Correlations</h2>
 <p class="note">Spearman rank correlation for the selected period (+1: rise together, &minus;1: one rises as the other falls, near 0: no relationship).
-Small samples give noisy values; n is the number of weeks with both values.</p>
+Small samples give noisy values; n is the number of weeks with both values.
+Weather is for the days before each site's own sample date.</p>
 <div class="scroll"><table id="corr"></table></div></div>
 
 <div class="card"><h2>Data</h2>
@@ -217,14 +245,21 @@ const charts = {};
 function sel(range) {
     return range === 'all' ? ROWS : ROWS.filter(r => r.date.startsWith(range));
 }
+function num(v) {
+    return typeof v === 'number' ? v : null;
+}
 function pts(rows, key) {
-    return rows.filter(r => r[key] !== null && r[key] !== undefined).map(r => ({x: r.date, y: r[key]}));
+    // nulls, not omitted points, so missing weeks break the line
+    return rows.map(r => ({x: r.date, y: num(r[key])}));
+}
+function siteDate(r, code) {
+    // a resampled site has its own, later, date
+    return r[code + '_date'] || r.date;
 }
 function siteLines(rows, metric) {
     return SITES.map(([code, name], i) => ({
-        // nulls, not omitted points, so unsampled weeks break the line
         type: 'line', label: name,
-        data: rows.map(r => ({x: r.date, y: typeof r[code + '_' + metric] === 'number' ? r[code + '_' + metric] : null})),
+        data: rows.map(r => ({x: siteDate(r, code), y: num(r[code + '_' + metric])})),
         borderColor: COLOURS[i], backgroundColor: COLOURS[i], tension: 0.2,
         pointRadius: 3, spanGaps: false, yAxisID: 'y', order: 1}));
 }
@@ -237,8 +272,8 @@ function airLine(rows, axis) {
             borderColor: AIR, backgroundColor: AIR, borderDash: [5, 4], pointRadius: 2,
             yAxisID: axis, order: 0};
 }
-const LEVELS = ['Nil', 'Low', 'Medium', 'High'];
-const LEVEL_COLOURS = ['#95a5a6', '#27ae60', '#f39c12', '#c0392b'];
+const LEVELS = ['Nil', 'Low', 'Medium', 'High', 'Extreme'];
+const LEVEL_COLOURS = ['#95a5a6', '#27ae60', '#f39c12', '#c0392b', '#7d3c98'];
 function levelOf(v) {
     const i = typeof v === 'string' ? LEVELS.indexOf(v === 'None' ? 'Nil' : v) : -1;
     return i < 0 ? null : i;
@@ -249,20 +284,20 @@ function alertChart(rows) {
         type: 'line', label: name, stepped: 'middle', spanGaps: false,
         data: rows.map(r => {
             const l = levelOf(r[code + '_alert']);
-            return {x: r.date, y: l === null ? null : l + (i ? -0.08 : 0.08), level: l};
+            return {x: siteDate(r, code), y: l === null ? null : l + (i ? -0.08 : 0.08), level: l};
         }),
         borderColor: COLOURS[i], borderWidth: 2, pointRadius: 5,
         pointBackgroundColor: ctx => ctx.raw && ctx.raw.level !== null ? LEVEL_COLOURS[ctx.raw.level] : COLOURS[i],
         pointBorderColor: COLOURS[i]}));
     const o = opts('', 'linear');
-    o.scales.y = {min: -0.4, max: 3.4, ticks: {stepSize: 1, callback: v => LEVELS[v] || ''}};
+    o.scales.y = {min: -0.4, max: 4.4, ticks: {stepSize: 1, callback: v => LEVELS[v] || ''}};
     o.plugins.tooltip = {callbacks: {label: ctx => ctx.dataset.label + ': ' +
         (ctx.raw.level === null ? 'not reported' : LEVELS[ctx.raw.level])}};
     return [ds, o];
 }
 function opts(yTitle, yType, y2Title) {
     const o = {
-        responsive: true, maintainAspectRatio: false, interaction: {mode: 'index', intersect: false},
+        responsive: true, maintainAspectRatio: false, interaction: {mode: 'x', intersect: false},
         scales: {
             x: {type: 'time', time: {unit: 'month', tooltipFormat: 'EEE d MMM yyyy'}},
             y: {type: yType, title: {display: true, text: yTitle}},
@@ -305,6 +340,7 @@ function esc(s) {
 }
 
 function corrTable(rows) {
+    // weather before each site's own sample date
     const drivers = [['rain3', 'Rain, 3 days before'], ['rain7', 'Rain, 7 days before'],
                      ['tmax7', 'Max air temp, 7 days'], ['water_temp', 'Water temperature']];
     const results = [['enterococci', 'Enterococci'], ['bga_cells', 'Blue-green algae'],
@@ -315,7 +351,7 @@ function corrTable(rows) {
         h += '<tr><td>' + esc(dn) + '</td>';
         for (const [code] of SITES) {
             for (const [rk] of results) {
-                const a = dk === 'water_temp' ? code + '_water_temp' : dk;
+                const a = code + '_' + dk;
                 const b = code + '_' + rk;
                 if (a === b) { h += '<td></td>'; continue; }
                 const [rho, n] = spearman(rows, a, b);
@@ -331,14 +367,16 @@ function corrTable(rows) {
 
 function dataTable(rows) {
     const fmt = v => v === null || v === undefined ? '' : esc(v);
-    const cols = [['enterococci', 'Entero'], ['bga_cells', 'Algae'], ['water_temp', 'Water °C'],
-                  ['turbidity', 'NTU'], ['alert', 'Alert']];
+    const cols = [['date', 'resampled'], ['enterococci', 'Entero'], ['bga_cells', 'Algae'],
+                  ['water_temp', 'Water °C'], ['turbidity', 'NTU'], ['alert', 'Alert']];
     let h = '<thead><tr><th>Sample date</th><th>Rain 3d</th><th>Rain 7d</th><th>Max air 7d</th>' +
         SITES.map(([, n]) => cols.map(([, cn]) => '<th>' + esc(n.replace('Yarralumla ', '')) + ' ' + cn + '</th>').join('')).join('') +
         '</tr></thead><tbody>';
     for (const r of rows.slice().reverse()) {
         h += '<tr><td>' + esc(r.date) + '</td><td>' + fmt(r.rain3) + '</td><td>' + fmt(r.rain7) + '</td><td>' + fmt(r.tmax7) + '</td>' +
-            SITES.map(([code]) => cols.map(([k]) => '<td>' + fmt(r[code + '_' + k]) + '</td>').join('')).join('') + '</tr>';
+            SITES.map(([code]) => cols.map(([k]) => '<td>' +
+                (k === 'date' ? (r[code + '_date'] && r[code + '_date'] !== r.date ? esc(r[code + '_date']) : '')
+                              : fmt(r[code + '_' + k])) + '</td>').join('')).join('') + '</tr>';
     }
     document.getElementById('data').innerHTML = h + '</tbody>';
 }
@@ -389,20 +427,26 @@ def main(argv=None):
     args = p.parse_args(argv)
     d = args.report_dir
     out = os.path.join(d, 'history.html')
+    # always parse (cached, so cheap) so unreadable reports keep failing
+    results, problems = parse_reports(d, os.path.join(d, 'pdf_results.json'))
+    rc = 1 if problems else 0
     if not args.force and not needs_rebuild(d, out):
-        return 0
-    results = parse_reports(d, os.path.join(d, 'pdf_results.json'))
+        return rc
     if not results:
         print('no results parsed from %s' % d, file=sys.stderr)
         return 1
     first = date.fromisoformat(min(results)) - timedelta(days=8)
-    weather = fetch_weather(first, date.today(), os.path.join(d, 'weather_daily.json'))
+    weather, ok = fetch_weather(first, date.today(), os.path.join(d, 'weather_daily.json'))
+    if not ok and os.path.exists(out):
+        # keep the last page and retry next run, rather than publishing
+        # stale weather and pushing the next rebuild a day away
+        return 1
     rows = build_rows(results, weather)
     write_atomic(os.path.join(d, 'history_data.csv'), to_csv(rows))
     write_atomic(os.path.join(d, 'history_data.json'), json.dumps(rows, indent=1))
     write_atomic(out, render(rows, args.year))
     print('Wrote %s (%d samples)' % (out, len(rows)))
-    return 0
+    return rc if ok else 1
 
 
 if __name__ == '__main__':
