@@ -66,4 +66,7 @@ save_state() {
     run_checked water_quality.py \
         "The lake water quality map or the NCA results PDF archive is stale
 (check the output below for which)."
+    # rebuilds only when a new results PDF arrives or the page is a day old
+    run_checked water_quality_history.py \
+        "The Yarralumla water quality history page is not being updated."
 ) >> forecast.log 2>&1
