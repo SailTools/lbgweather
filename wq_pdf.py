@@ -26,7 +26,7 @@ METRICS = [
 NUM_RE = re.compile(r'^([<>]?)(\d+(?:\.\d+)?)$')
 ALERT_WORDS = {'nil', 'low', 'medium', 'high', 'extreme', 'none'}
 # bump when parsing changes, so cached results are re-extracted
-PARSER_VERSION = 4
+PARSER_VERSION = 5
 # starts of the other row labels, so a row with no values (e.g. turbidity
 # "In Progress") doesn't borrow the numbers of the row next to it
 OTHER_LABELS = ('site', 'sample', 'date', 'weather', 'wind', 'water', 'odour',
@@ -74,6 +74,29 @@ def to_iso(text):
         return None
 
 
+def label_lines(pw, left_edge):
+    """[(y, text)] of the row-label column, top to bottom."""
+    lines = []
+    for w in sorted((w for w in pw if w[1] < left_edge), key=lambda w: (w[2], w[1])):
+        if lines and abs(w[2] - lines[-1][0]) < 2:
+            lines[-1][1].append(w[4])
+        else:
+            lines.append((w[2], [w[4]]))
+    return [(y, ' '.join(t).lower()) for y, t in lines]
+
+
+def find_label(lines, keyword):
+    """y of the first label line containing keyword; a label split over two
+    lines ("Total blue-" / "green algae") is matched only if no single line is."""
+    for y, text in lines:
+        if keyword in text:
+            return y
+    for (y, a), (_, b) in zip(lines, lines[1:]):
+        if keyword in re.sub(r'-\s+', '-', a + ' ' + b):
+            return y
+    return None
+
+
 def parse(path):
     """Return {'sample_date': 'YYYY-MM-DD' or None, 'sites': {code: {key: value}}}.
 
@@ -93,12 +116,16 @@ def parse(path):
     for page in sorted({w[0] for w in ws}):
         pw = [w for w in ws if w[0] == page]
         codes = [w for w in pw if re.match(r'^LBG\d{3}$', w[4])]
-        if len({w[4] for w in codes}) < 2:
+        distinct = {w[4] for w in codes}
+        # a lone site code (e.g. beside an unreadable "LBG###") needs the
+        # column spacing from an earlier page
+        if not distinct or (len(distinct) == 1 and half is None):
             codes = []
         if codes:
             cols = {w[4]: w[1] + w[3] / 2 for w in codes}
             xs = sorted(cols.values())
-            half = min(b - a for a, b in zip(xs, xs[1:])) / 2
+            if len(xs) > 1:
+                half = min(b - a for a, b in zip(xs, xs[1:])) / 2
             left_edge = xs[0] - half
             code_ys = {w[2] for w in codes}
             code_y = min(code_ys)
@@ -114,10 +141,10 @@ def parse(path):
                         sites.setdefault(code, {}).setdefault('sample_date', d)
         if cols is None:
             continue
+        lines = label_lines(pw, left_edge)
         for keyword, key, kind in METRICS:
-            labels = [w for w in pw if keyword in w[4].lower() and w[1] < left_edge]
-            if labels:
-                ly = labels[0][2]
+            ly = find_label(lines, keyword)
+            if ly is not None:
                 others = [w[2] for w in pw if w[1] < left_edge and abs(w[2] - ly) > 3
                           and (w[4].lower().startswith(OTHER_LABELS)
                                or any(k in w[4].lower() for k, _, _ in METRICS))]
