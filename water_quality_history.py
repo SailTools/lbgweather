@@ -156,6 +156,7 @@ h1 { font-size: 22px; margin: 8px 0 4px; }
 .card h2 { font-size: 16px; margin: 0 0 4px; }
 .card p.note { font-size: 13px; color: #7f8c8d; margin: 0 0 8px; }
 .chart { position: relative; height: 320px; }
+.chart.short { height: 200px; }
 .range button { font-size: 14px; padding: 4px 12px; border: 1px solid #3498db; background: #fff; color: #3498db; border-radius: 4px; cursor: pointer; }
 .range button.on { background: #3498db; color: #fff; }
 table { border-collapse: collapse; font-size: 13px; width: 100%; }
@@ -182,6 +183,10 @@ Updated __UPDATED__.</div>
 <div class="card"><h2>Blue-green algae and air temperature</h2>
 <p class="note">Total cyanobacteria cells/mL, log scale. Line: highest air temperature in the 7 days before sampling.</p>
 <div class="chart"><canvas id="cAlgae"></canvas></div></div>
+
+<div class="card"><h2>Proposed recreational alert level</h2>
+<p class="note">The lab's proposed blue-green algae alert level for each site (reported from October 2025).</p>
+<div class="chart short"><canvas id="cAlert"></canvas></div></div>
 
 <div class="card"><h2>Water temperature</h2>
 <p class="note">Measured at sampling, with the 7-day maximum air temperature for comparison.</p>
@@ -231,6 +236,29 @@ function airLine(rows, axis) {
     return {type: 'line', label: 'Max air temp, 7 days before (°C)', data: pts(rows, 'tmax7'),
             borderColor: AIR, backgroundColor: AIR, borderDash: [5, 4], pointRadius: 2,
             yAxisID: axis, order: 0};
+}
+const LEVELS = ['Nil', 'Low', 'Medium', 'High'];
+const LEVEL_COLOURS = ['#95a5a6', '#27ae60', '#f39c12', '#c0392b'];
+function levelOf(v) {
+    const i = typeof v === 'string' ? LEVELS.indexOf(v === 'None' ? 'Nil' : v) : -1;
+    return i < 0 ? null : i;
+}
+function alertChart(rows) {
+    // offset the two sites slightly so equal levels don't hide each other
+    const ds = SITES.map(([code, name], i) => ({
+        type: 'line', label: name, stepped: 'middle', spanGaps: false,
+        data: rows.map(r => {
+            const l = levelOf(r[code + '_alert']);
+            return {x: r.date, y: l === null ? null : l + (i ? -0.08 : 0.08), level: l};
+        }),
+        borderColor: COLOURS[i], borderWidth: 2, pointRadius: 5,
+        pointBackgroundColor: ctx => ctx.raw && ctx.raw.level !== null ? LEVEL_COLOURS[ctx.raw.level] : COLOURS[i],
+        pointBorderColor: COLOURS[i]}));
+    const o = opts('', 'linear');
+    o.scales.y = {min: -0.4, max: 3.4, ticks: {stepSize: 1, callback: v => LEVELS[v] || ''}};
+    o.plugins.tooltip = {callbacks: {label: ctx => ctx.dataset.label + ': ' +
+        (ctx.raw.level === null ? 'not reported' : LEVELS[ctx.raw.level])}};
+    return [ds, o];
 }
 function opts(yTitle, yType, y2Title) {
     const o = {
@@ -320,6 +348,7 @@ function show(range) {
     document.querySelectorAll('#ranges button').forEach(b => b.classList.toggle('on', b.dataset.r === range));
     draw('cEntero', [...siteLines(rows, 'enterococci'), rainBars(rows)], opts('MPN/100mL', 'logarithmic', 'Rain (mm)'));
     draw('cAlgae', [...siteLines(rows, 'bga_cells'), airLine(rows, 'y2')], opts('cells/mL', 'logarithmic', 'Air °C'));
+    draw('cAlert', ...alertChart(rows));
     const t = opts('°C', 'linear');
     draw('cTemp', [...siteLines(rows, 'water_temp'), airLine(rows, 'y')], t);
     draw('cTurb', [...siteLines(rows, 'turbidity'), rainBars(rows)], opts('NTU', 'linear', 'Rain (mm)'));
