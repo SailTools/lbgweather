@@ -64,5 +64,6 @@ save_state() {
     run_checked forecast_logger.py \
         "Forecast data on lbgweather.au (weekly view, model forecasts, BOM) is stale."
     run_checked water_quality.py \
-        "The lake water quality map on lbgweather.au is stale."
+        "The lake water quality map or the NCA results PDF archive is stale
+(check the output below for which)."
 ) >> forecast.log 2>&1
