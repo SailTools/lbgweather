@@ -10,9 +10,9 @@ Weather windows run back from each site's own sample date: a site is often
 resampled a day or two after the rest, and the report gives the resample.
 
 Rebuilds only when a PDF or this code is newer than the page or the page is a
-day old, so it is cheap to run hourly. --force rebuilds regardless. Exits
-non-zero if a PDF yields no results or the weather can't be fetched, so the
-hourly cron reports it.
+day old, so it is cheap to run hourly. --force rebuilds regardless. If a PDF
+yields no results or the weather can't be fetched it exits non-zero without
+touching the published files, so the hourly cron reports it and retries.
 """
 
 import argparse
@@ -70,7 +70,8 @@ def parse_reports(report_dir, cache_path):
                 problems.append(name)
                 continue
         fresh[key] = r
-        if not r.get('sample_date') or not r.get('sites'):
+        if not r.get('sample_date') or not any(
+                m in site for site in r.get('sites', {}).values() for m in METRICS):
             print('no results found in %s' % name, file=sys.stderr)
             problems.append(name)
             continue
@@ -91,8 +92,10 @@ def fetch_weather(start, end, cache_path):
             'timezone': 'Australia/Sydney'})
         resp.raise_for_status()
         d = resp.json()['daily']
-        for day, rain, tmax in zip(d['time'], d['precipitation_sum'],
-                                   d['temperature_2m_max']):
+        cols = [d['time'], d['precipitation_sum'], d['temperature_2m_max']]
+        if not cols[0] or len({len(c) for c in cols}) != 1:
+            raise ValueError('malformed daily data')
+        for day, rain, tmax in zip(*cols):
             if rain is not None or tmax is not None:
                 cache[day] = {'rain': rain, 'tmax': tmax}
         write_atomic(cache_path, json.dumps(cache, indent=0, sort_keys=True))
@@ -204,11 +207,11 @@ Updated __UPDATED__.</div>
 <div class="card range">Show: <span id="ranges"></span></div>
 
 <div class="card"><h2>Enterococci (bacteria) and rainfall</h2>
-<p class="note">MPN/100mL, log scale. Bars: rainfall in the 7 days before sampling.</p>
+<p class="note">MPN/100mL, log scale. Bars: rainfall in the 7 days before the report's sample date. Hover a point for the weather before that site's own sample (a site is sometimes resampled a day or two later).</p>
 <div class="chart"><canvas id="cEntero"></canvas></div></div>
 
 <div class="card"><h2>Blue-green algae and air temperature</h2>
-<p class="note">Total cyanobacteria cells/mL, log scale. Line: highest air temperature in the 7 days before sampling.</p>
+<p class="note">Total cyanobacteria cells/mL, log scale. Line: highest air temperature in the 7 days before the report's sample date. Hover a point for the weather before that site's own sample (a site is sometimes resampled a day or two later).</p>
 <div class="chart"><canvas id="cAlgae"></canvas></div></div>
 
 <div class="card"><h2>Proposed recreational alert level</h2>
@@ -220,7 +223,7 @@ Updated __UPDATED__.</div>
 <div class="chart"><canvas id="cTemp"></canvas></div></div>
 
 <div class="card"><h2>Turbidity and rainfall</h2>
-<p class="note">NTU. Bars: rainfall in the 7 days before sampling.</p>
+<p class="note">NTU. Bars: rainfall in the 7 days before the report's sample date. Hover a point for the weather before that site's own sample (a site is sometimes resampled a day or two later).</p>
 <div class="chart"><canvas id="cTurb"></canvas></div></div>
 
 <div class="card"><h2>Correlations</h2>
@@ -252,6 +255,13 @@ function pts(rows, key) {
     // nulls, not omitted points, so missing weeks break the line
     return rows.map(r => ({x: r.date, y: num(r[key])}));
 }
+function siteWeather(r, code) {
+    // weather before this site's own sample date
+    const f = v => v === null || v === undefined ? '?' : v;
+    if (!r[code + '_date']) return '';
+    return 'rain ' + f(r[code + '_rain3']) + ' mm (3 days), ' + f(r[code + '_rain7']) +
+        ' mm (7 days), max air ' + f(r[code + '_tmax7']) + '°C';
+}
 function siteDate(r, code) {
     // a resampled site has its own, later, date
     return r[code + '_date'] || r.date;
@@ -259,16 +269,17 @@ function siteDate(r, code) {
 function siteLines(rows, metric) {
     return SITES.map(([code, name], i) => ({
         type: 'line', label: name,
-        data: rows.map(r => ({x: siteDate(r, code), y: num(r[code + '_' + metric])})),
+        data: rows.map(r => ({x: siteDate(r, code), y: num(r[code + '_' + metric]),
+                              before: siteWeather(r, code)})),
         borderColor: COLOURS[i], backgroundColor: COLOURS[i], tension: 0.2,
         pointRadius: 3, spanGaps: false, yAxisID: 'y', order: 1}));
 }
 function rainBars(rows) {
-    return {type: 'bar', label: 'Rain, 7 days before (mm)', data: pts(rows, 'rain7'),
+    return {type: 'bar', label: 'Rain, 7 days before report date (mm)', data: pts(rows, 'rain7'),
             backgroundColor: RAIN, yAxisID: 'y2', order: 2, barPercentage: 1, categoryPercentage: 1};
 }
 function airLine(rows, axis) {
-    return {type: 'line', label: 'Max air temp, 7 days before (°C)', data: pts(rows, 'tmax7'),
+    return {type: 'line', label: 'Max air temp, 7 days before report date (°C)', data: pts(rows, 'tmax7'),
             borderColor: AIR, backgroundColor: AIR, borderDash: [5, 4], pointRadius: 2,
             yAxisID: axis, order: 0};
 }
@@ -291,8 +302,8 @@ function alertChart(rows) {
         pointBorderColor: COLOURS[i]}));
     const o = opts('', 'linear');
     o.scales.y = {min: -0.4, max: 4.4, ticks: {stepSize: 1, callback: v => LEVELS[v] || ''}};
-    o.plugins.tooltip = {callbacks: {label: ctx => ctx.dataset.label + ': ' +
-        (ctx.raw.level === null ? 'not reported' : LEVELS[ctx.raw.level])}};
+    o.plugins.tooltip.callbacks.label = ctx => ctx.dataset.label + ': ' +
+        (ctx.raw.level === null ? 'not reported' : LEVELS[ctx.raw.level]);
     return [ds, o];
 }
 function opts(yTitle, yType, y2Title) {
@@ -302,7 +313,9 @@ function opts(yTitle, yType, y2Title) {
             x: {type: 'time', time: {unit: 'month', tooltipFormat: 'EEE d MMM yyyy'}},
             y: {type: yType, title: {display: true, text: yTitle}},
         },
-        plugins: {legend: {position: 'bottom'}},
+        plugins: {legend: {position: 'bottom'},
+                  tooltip: {callbacks: {afterLabel: ctx => ctx.raw && ctx.raw.before ?
+                      '  before sampling: ' + ctx.raw.before : ''}}},
     };
     if (y2Title) o.scales.y2 = {position: 'right', title: {display: true, text: y2Title},
                                 grid: {drawOnChartArea: false}, beginAtZero: true};
@@ -370,12 +383,14 @@ function dataTable(rows) {
     const cols = [['date', 'resampled'], ['enterococci', 'Entero'], ['bga_cells', 'Algae'],
                   ['water_temp', 'Water °C'], ['turbidity', 'NTU'], ['alert', 'Alert']];
     let h = '<thead><tr><th>Sample date</th><th>Rain 3d</th><th>Rain 7d</th><th>Max air 7d</th>' +
+        // a resampled site shows its own date and the weather before it
         SITES.map(([, n]) => cols.map(([, cn]) => '<th>' + esc(n.replace('Yarralumla ', '')) + ' ' + cn + '</th>').join('')).join('') +
         '</tr></thead><tbody>';
     for (const r of rows.slice().reverse()) {
         h += '<tr><td>' + esc(r.date) + '</td><td>' + fmt(r.rain3) + '</td><td>' + fmt(r.rain7) + '</td><td>' + fmt(r.tmax7) + '</td>' +
             SITES.map(([code]) => cols.map(([k]) => '<td>' +
-                (k === 'date' ? (r[code + '_date'] && r[code + '_date'] !== r.date ? esc(r[code + '_date']) : '')
+                (k === 'date' ? (r[code + '_date'] && r[code + '_date'] !== r.date ?
+                                 esc(r[code + '_date']) + '<br><small>' + esc(siteWeather(r, code)) + '</small>' : '')
                               : fmt(r[code + '_' + k])) + '</td>').join('')).join('') + '</tr>';
     }
     document.getElementById('data').innerHTML = h + '</tbody>';
@@ -429,24 +444,24 @@ def main(argv=None):
     out = os.path.join(d, 'history.html')
     # always parse (cached, so cheap) so unreadable reports keep failing
     results, problems = parse_reports(d, os.path.join(d, 'pdf_results.json'))
-    rc = 1 if problems else 0
-    if not args.force and not needs_rebuild(d, out):
-        return rc
-    if not results:
-        print('no results parsed from %s' % d, file=sys.stderr)
+    # on any failure keep the last good page (rather than one missing a week
+    # or with stale weather) and leave it due for a rebuild, so the next run
+    # retries and cron keeps reporting the failure until it is fixed
+    if problems or not results:
+        print('not rebuilding: %d unreadable report(s)' % len(problems), file=sys.stderr)
         return 1
+    if not args.force and not needs_rebuild(d, out):
+        return 0
     first = date.fromisoformat(min(results)) - timedelta(days=8)
     weather, ok = fetch_weather(first, date.today(), os.path.join(d, 'weather_daily.json'))
-    if not ok and os.path.exists(out):
-        # keep the last page and retry next run, rather than publishing
-        # stale weather and pushing the next rebuild a day away
+    if not ok:
         return 1
     rows = build_rows(results, weather)
     write_atomic(os.path.join(d, 'history_data.csv'), to_csv(rows))
     write_atomic(os.path.join(d, 'history_data.json'), json.dumps(rows, indent=1))
     write_atomic(out, render(rows, args.year))
     print('Wrote %s (%d samples)' % (out, len(rows)))
-    return rc if ok else 1
+    return 0
 
 
 if __name__ == '__main__':
