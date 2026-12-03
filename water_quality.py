@@ -61,12 +61,14 @@ def find_report_urls(html):
     urls = []
     for href, text in re.findall(r'<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
                                  html, re.DOTALL | re.IGNORECASE):
-        name = urllib.parse.unquote(href.rsplit('/', 1)[-1])
+        href = href.replace('&amp;', '&')
+        # the filename part of the path, ignoring any query or fragment
+        name = urllib.parse.unquote(urllib.parse.urlparse(href).path.rsplit('/', 1)[-1])
         # NCA has used both "Water Quality Results ..." and
         # "water_quality_results_-_..." filenames
         words = re.sub(r'[\s_-]+', ' ', name + ' ' + clean_html(text)).lower()
         if name.lower().endswith('.pdf') and 'water quality' in words:
-            url = urllib.parse.urljoin(NCA_URL, href.replace('&amp;', '&'))
+            url = urllib.parse.urljoin(NCA_URL, href)
             if url not in urls:
                 urls.append(url)
     return urls
@@ -83,6 +85,9 @@ def archive_reports(html):
     for url in urls:
         name = urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit('/', 1)[-1])
         name = re.sub(r'[^A-Za-z0-9._ -]', '_', name).lstrip('.')
+        # it is served publicly, so it must be served as a PDF
+        if not name.lower().endswith('.pdf'):
+            name += '.pdf'
         path = os.path.join(REPORT_DIR, name)
         if os.path.exists(path):
             continue
@@ -130,8 +135,10 @@ def record_history(html, locations):
     try:
         with open(HISTORY_FILE) as f:
             for line in f:
-                if line.strip():
+                try:
                     last = json.loads(line)
+                except ValueError:
+                    pass        # torn or blank line: compare with the last good one
     except FileNotFoundError:
         pass
     if last is not None:
@@ -403,7 +410,6 @@ def main():
         return 1
 
     write_json_output(locations)
-    record_history(html, locations)
     is_closed = write_yarralumla_output(locations)
     check_and_notify(locations)
 
@@ -415,7 +421,15 @@ def main():
         print("Yarralumla Bay is CLOSED")
 
     # after the status updates, so an archive failure can't hold those up
-    return 0 if archive_reports(html) else 1
+    ok = True
+    for step in (lambda: record_history(html, locations) is None,
+                 lambda: archive_reports(html)):
+        try:
+            ok = step() and ok
+        except Exception as e:
+            print(f"Archive step failed: {e}", file=sys.stderr)
+            ok = False
+    return 0 if ok else 1
 
 
 if __name__ == '__main__':
