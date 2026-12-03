@@ -146,9 +146,14 @@ def record_history(html, locations):
         if last == entry:
             return
     os.makedirs(REPORT_DIR, exist_ok=True)
-    with open(HISTORY_FILE, 'a') as f:
-        f.write(json.dumps(dict(seen=datetime.now(timezone.utc).isoformat(),
-                                **entry)) + '\n')
+    with open(HISTORY_FILE, 'a+b') as f:
+        # an interrupted earlier write may have left no final newline
+        if f.tell() > 0:
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b'\n':
+                f.write(b'\n')
+        f.write((json.dumps(dict(seen=datetime.now(timezone.utc).isoformat(),
+                                **entry)) + '\n').encode())
     print(f"Recorded page change in {HISTORY_FILE}")
 
 
