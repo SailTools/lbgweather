@@ -26,7 +26,9 @@ METRICS = [
 NUM_RE = re.compile(r'^([<>]?)(\d+(?:\.\d+)?)$')
 ALERT_WORDS = {'nil', 'low', 'medium', 'high', 'extreme', 'none'}
 # bump when parsing changes, so cached results are re-extracted
-PARSER_VERSION = 5
+PARSER_VERSION = 6
+# most days a site sample date may be from the report's middle date
+MAX_DATE_SPREAD = 7
 # starts of the other row labels, so a row with no values (e.g. turbidity
 # "In Progress") doesn't borrow the numbers of the row next to it
 OTHER_LABELS = ('site', 'sample', 'date', 'weather', 'wind', 'water', 'odour',
@@ -182,6 +184,16 @@ def parse(path):
                 if abs(cols[code] - cx) <= half and (not codes or first_page.get(code) == page):
                     sites.setdefault(code, {}).setdefault(key, v)
     dates = sorted(s['sample_date'] for s in sites.values() if 'sample_date' in s)
+    if dates:
+        # a mistyped site date (24 Feb 2025 printed one as 24/04/25) is
+        # dropped, so the site falls back to the report date
+        mid = datetime.strptime(dates[len(dates) // 2], '%Y-%m-%d')
+        for s in sites.values():
+            if 'sample_date' in s and abs(
+                    (datetime.strptime(s['sample_date'], '%Y-%m-%d') - mid).days) > MAX_DATE_SPREAD:
+                print('%s: ignoring site date %s' % (path, s.pop('sample_date')),
+                      file=sys.stderr)
+        dates = sorted(s['sample_date'] for s in sites.values() if 'sample_date' in s)
     sample_date = dates[0] if dates else None
     if sample_date is None:
         m = re.search(r'(\d{2})(\d{2})(\d{4})(?:_\d+)?\.pdf$', path, re.IGNORECASE)
