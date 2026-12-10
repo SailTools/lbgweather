@@ -17,13 +17,12 @@ touching the published files, so the hourly cron reports it and retries.
 
 import argparse
 import csv
-import glob
 import io
 import json
 import os
 import sys
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 
@@ -51,13 +50,23 @@ def write_atomic(path, text):
     os.replace(path + '.tmp', path)
 
 
+def pdf_paths(report_dir):
+    """The archived PDFs, whatever the case of their extension."""
+    try:
+        names = os.listdir(report_dir)
+    except OSError:
+        return []
+    return sorted(os.path.join(report_dir, n) for n in names
+                  if n.lower().endswith('.pdf'))
+
+
 def parse_reports(report_dir, cache_path):
     """({sample_date: {site_code: {metric: value}}}, [problem PDFs]).
 
     Per-PDF results are cached, keyed by file and parser version."""
     cache = load_json(cache_path, {})
     out, fresh, problems = {}, {}, []
-    for path in sorted(glob.glob(os.path.join(report_dir, '*.pdf'))):
+    for path in pdf_paths(report_dir):
         name = os.path.basename(path)
         st = os.stat(path)
         key = '%s:%d:%d:v%d' % (name, st.st_size, int(st.st_mtime), wq_pdf.PARSER_VERSION)
@@ -69,12 +78,13 @@ def parse_reports(report_dir, cache_path):
                 print('cannot parse %s: %s' % (name, e), file=sys.stderr)
                 problems.append(name)
                 continue
-        fresh[key] = r
         if not r.get('sample_date') or not any(
                 m in site for site in r.get('sites', {}).values() for m in METRICS):
             print('no results found in %s' % name, file=sys.stderr)
             problems.append(name)
             continue
+        # only good results are cached, so a failure is retried every run
+        fresh[key] = r
         # a later upload for the same date (e.g. "..._0.pdf") wins
         out[r['sample_date']] = r['sites']
     write_atomic(cache_path, json.dumps(fresh, indent=1, sort_keys=True))
@@ -93,8 +103,7 @@ def fetch_weather(start, end, cache_path):
         resp.raise_for_status()
         d = resp.json()['daily']
         cols = [d['time'], d['precipitation_sum'], d['temperature_2m_max']]
-        if not cols[0] or len({len(c) for c in cols}) != 1:
-            raise ValueError('malformed daily data')
+        check_daily(cols, start, end)
         for day, rain, tmax in zip(*cols):
             if rain is not None or tmax is not None:
                 cache[day] = {'rain': rain, 'tmax': tmax}
@@ -103,6 +112,29 @@ def fetch_weather(start, end, cache_path):
         print('weather fetch failed: %s' % e, file=sys.stderr)
         return cache, False
     return cache, True
+
+
+# the archive lags real time by a few days, so only older days must be filled
+ARCHIVE_LAG_DAYS = 7
+
+
+def check_daily(cols, start, end):
+    """Raise ValueError unless cols is one numeric (or null) value per day
+    from start to end, with nothing missing before the archive lag."""
+    days, rain, tmax = cols
+    n = (end - start).days + 1
+    if any(len(c) != n for c in cols):
+        raise ValueError('expected %d days, got %s' % (n, [len(c) for c in cols]))
+    for i, day in enumerate(days):
+        want = start + timedelta(days=i)
+        if day != want.isoformat():
+            raise ValueError('unexpected date %r, wanted %s' % (day, want))
+        for v in (rain[i], tmax[i]):
+            if v is None:
+                if want <= end - timedelta(days=ARCHIVE_LAG_DAYS):
+                    raise ValueError('no data for %s' % day)
+            elif isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError('bad value %r for %s' % (v, day))
 
 
 def window(weather, d, days):
@@ -164,7 +196,7 @@ def needs_rebuild(report_dir, out):
         return True
     if time.time() - built > REBUILD_AGE_S:
         return True
-    inputs = glob.glob(os.path.join(report_dir, '*.pdf')) + [
+    inputs = pdf_paths(report_dir) + [
         os.path.abspath(__file__), wq_pdf.__file__]
     return any(os.path.getmtime(p) > built for p in inputs)
 
@@ -453,7 +485,10 @@ def main(argv=None):
     if not args.force and not needs_rebuild(d, out):
         return 0
     first = date.fromisoformat(min(results)) - timedelta(days=8)
-    weather, ok = fetch_weather(first, date.today(), os.path.join(d, 'weather_daily.json'))
+    # the archive's last allowed day is today in UTC, a day behind Sydney
+    # before 11am
+    end = datetime.now(timezone.utc).date()
+    weather, ok = fetch_weather(first, end, os.path.join(d, 'weather_daily.json'))
     if not ok:
         return 1
     rows = build_rows(results, weather)
