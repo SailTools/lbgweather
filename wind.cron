@@ -12,7 +12,8 @@ cd $HOME/wind
     # without this the failure is invisible in cron mail.
     python3 wind_logger.py || echo "WIND LOGGER FAILED rc=$?"
 
-    python3 bom_logger.py
+    # bom_logger.py (BOM hourly forecast into wind_logs/*_bom.csv) stopped
+    # when BOM closed its API to outside requests on 9 Dec 2026
     # Shadow-feed the new ingest receiver from the same cloud data, so the
     # whole server half runs on real data while production is untouched.
     # Scaffolding for the cutover - delete once the collector posts directly.
