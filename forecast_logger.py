@@ -16,6 +16,8 @@ import math
 import os
 import sys
 import tempfile
+import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 
@@ -84,17 +86,17 @@ def open_meteo_get(params):
     raise err
 
 
-# BOM API (Australia)
-BOM_HOURLY_URL = "https://api.weather.bom.gov.au/v1/locations/r3dp5e/forecasts/hourly"
-BOM_DAILY_URL = "https://api.weather.bom.gov.au/v1/locations/r3dp5e0/forecasts/daily"
-
-# Compass direction to degrees
-COMPASS_TO_DEG = {
-    'N': 0, 'NNE': 22.5, 'NE': 45, 'ENE': 67.5,
-    'E': 90, 'ESE': 112.5, 'SE': 135, 'SSE': 157.5,
-    'S': 180, 'SSW': 202.5, 'SW': 225, 'WSW': 247.5,
-    'W': 270, 'WNW': 292.5, 'NW': 315, 'NNW': 337.5
-}
+# BOM daily forecast for Canberra from the Bureau's anonymous FTP service. The
+# api.weather.bom.gov.au JSON API (hourly and daily) has refused all requests
+# since 9 Dec 2026, so there is no BOM hourly forecast any more.
+BOM_FTP_URL = "ftp://ftp.bom.gov.au/anon/gen/fwo/IDN10035.xml"
+BOM_TEXT_AAC = "NSW_ME006"      # Canberra: the full forecast text, with wind
+BOM_PRECIS_AAC = "NSW_PT027"    # Canberra: min/max, precis, rain chance, icon
+# forecast_icon_code -> the API's icon_descriptor names, as the web UI uses
+BOM_ICONS = {1: 'sunny', 2: 'clear', 3: 'partly_cloudy', 4: 'cloudy', 6: 'haze',
+             8: 'light_rain', 9: 'wind', 10: 'fog', 11: 'shower', 12: 'rain',
+             13: 'dust', 14: 'frost', 15: 'snow', 16: 'storm', 17: 'light_shower',
+             18: 'heavy_shower', 19: 'cyclone'}
 
 
 def kmh_to_knots(kmh):
@@ -171,50 +173,66 @@ def fetch_open_meteo_forecasts():
     return results
 
 
-def fetch_bom_forecast():
-    """Fetch BOM hourly forecast"""
-    resp = requests.get(BOM_HOURLY_URL, timeout=10)
-    resp.raise_for_status()
-    data = resp.json()
-
-    if not data.get('data'):
-        return None
-
-    # Get issue time from metadata if available, otherwise use current time
-    metadata = data.get('metadata', {})
-    issue_time_str = metadata.get('issue_time')
-    if not issue_time_str:
-        now = datetime.now(timezone.utc)
-        issue_hour = now.hour  # BOM updates hourly
-        issue_time = now.replace(minute=0, second=0, microsecond=0)
-        issue_time_str = issue_time.strftime('%Y-%m-%dT%H:%M:%SZ')
-
-    forecasts = []
-    for entry in data['data']:
-        wind = entry.get('wind', {})
-        direction = wind.get('direction')
-
-        forecast_time = entry.get('time')
-        if not forecast_time:
+def parse_bom_daily(xml_text):
+    """BOM's IDN10035 XML -> {'issue_time', 'data': [day...]} in the shape the
+    old API gave, so the web UI and calendar read it unchanged."""
+    root = ET.fromstring(xml_text)
+    days = {}
+    for area in root.iter('area'):
+        aac = area.get('aac')
+        if aac not in (BOM_TEXT_AAC, BOM_PRECIS_AAC):
             continue
-
-        forecasts.append({
-            'valid_time': forecast_time,
-            'wind_kt': wind.get('speed_knot'),
-            'gust_kt': wind.get('gust_speed_knot'),
-            'wind_dir': COMPASS_TO_DEG.get(direction) if direction else None,
-            'temp': entry.get('temp'),
-            'icon': entry.get('icon_descriptor'),
-            'is_night': entry.get('is_night', False),
-            'rain_chance': entry.get('rain', {}).get('chance'),
+        for fp in area.iter('forecast-period'):
+            local = fp.get('start-time-local') or ''
+            try:
+                day = datetime.fromisoformat(local).date()
+            except ValueError:
+                continue
+            d = days.setdefault(day, {})
+            for el in fp:
+                kind, text = el.get('type'), (el.text or '').strip()
+                if aac == BOM_TEXT_AAC and kind == 'forecast':
+                    d['extended_text'] = text
+                elif aac == BOM_PRECIS_AAC:
+                    if kind == 'precis':
+                        d['short_text'] = text
+                    elif kind == 'probability_of_precipitation':
+                        try:
+                            d['rain_chance'] = int(text.rstrip('%'))
+                        except ValueError:
+                            pass
+                    elif kind in ('air_temperature_minimum', 'air_temperature_maximum'):
+                        try:
+                            d['temp_min' if kind.endswith('minimum') else 'temp_max'] = int(text)
+                        except ValueError:
+                            pass
+                    elif kind == 'forecast_icon_code':
+                        try:
+                            d['icon_descriptor'] = BOM_ICONS.get(int(text))
+                        except ValueError:
+                            pass
+    data = []
+    for day in sorted(days):
+        d = days[day]
+        if not d.get('extended_text') and not d.get('short_text'):
+            continue
+        midnight = datetime(day.year, day.month, day.day, tzinfo=CANBERRA_TZ)
+        data.append({
+            'date': midnight.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'temp_min': d.get('temp_min'),
+            'temp_max': d.get('temp_max'),
+            'extended_text': d.get('extended_text'),
+            'short_text': d.get('short_text'),
+            'icon_descriptor': d.get('icon_descriptor'),
+            'rain': {'chance': d.get('rain_chance')},
         })
+    issue = root.findtext('amoc/issue-time-utc')
+    return {'issue_time': issue, 'source': BOM_FTP_URL, 'data': data}
 
-    if forecasts:
-        return {
-            'issue_time': issue_time_str,
-            'forecasts': forecasts,
-        }
-    return None
+
+def fetch_bom_daily():
+    with urllib.request.urlopen(BOM_FTP_URL, timeout=30) as resp:
+        return parse_bom_daily(resp.read())
 
 
 def get_latest_issue_time(model_name):
@@ -662,31 +680,13 @@ def main():
         print(f"  Open-Meteo error: {e}")
         failed.append('Open-Meteo')
 
-    # Fetch BOM forecast
-    try:
-        bom_data = fetch_bom_forecast()
-        if bom_data:
-            if log_forecast('bom', bom_data):
-                print(f"  BOM: logged {len(bom_data['forecasts'])} forecast points "
-                      f"(issue: {bom_data['issue_time']})")
-            else:
-                print(f"  BOM: already logged (issue: {bom_data['issue_time']})")
-        else:
-            print("  BOM: no data available")
-            failed.append('BOM')
-    except Exception as e:
-        print(f"  BOM error: {e}")
-        failed.append('BOM')
-
     # BOM daily forecast, served as-is so the web UI needs no third-party fetch
     try:
-        resp = requests.get(BOM_DAILY_URL, timeout=10)
-        resp.raise_for_status()
-        daily = resp.json()
-        if daily.get('data'):
+        daily = fetch_bom_daily()
+        if daily['data']:
             os.makedirs(LATEST_DIR, exist_ok=True)
             write_json_atomic(os.path.join(LATEST_DIR, 'bom_daily.json'), daily)
-            print(f"  BOM daily: {len(daily['data'])} days")
+            print(f"  BOM daily: {len(daily['data'])} days (issue: {daily['issue_time']})")
         else:
             print("  BOM daily: no data available")
             failed.append('BOM daily')
