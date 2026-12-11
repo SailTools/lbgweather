@@ -397,6 +397,15 @@ def read_archive_lines(model_name, date):
     return lines
 
 
+def bom_issue_date(line):
+    """Canberra date a BOM archive line was issued, or None."""
+    try:
+        return datetime.strptime(line['issue_time'], '%Y-%m-%dT%H:%M:%SZ').replace(
+            tzinfo=timezone.utc).astimezone(CANBERRA_TZ).date()
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def write_day_summary(date, fresh=None):
     """Write archive/YYYY/MM/DD.json holding one forecast per model for the day,
     so the web UI needs one request instead of one per model plus live APIs.
@@ -412,6 +421,11 @@ def write_day_summary(date, fresh=None):
                 models[model_name] = points
                 continue
         lines = read_archive_lines(model_name, date)
+        if model_name == 'bom' and not any(
+                (bom_issue_date(l) or date.min) >= date - timedelta(days=1) for l in lines):
+            # no issue from the day or the day before: what is left is from
+            # before BOM stopped serving forecasts (9 Dec 2026), not current
+            continue
         if not lines:
             continue
         if model_name == 'bom':
