@@ -2,6 +2,7 @@
 """Tests for anemometer_watch: stuck-at-zero detection and its alert state."""
 
 import contextlib
+import glob
 import io
 import json
 import os
@@ -48,6 +49,10 @@ def write_forecast(root, local_hour, kt):
             d = json.load(f)
     except OSError:
         d = {'models': {'ecmwf': [], 'gfs': []}}
+    # issued just before the hour it forecasts
+    issued = (local_hour - timedelta(hours=1)).replace(tzinfo=fw.TZ).astimezone(
+        timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    d['issued'] = {'ecmwf': issued, 'gfs': issued}
     vt = local_hour.replace(tzinfo=fw.TZ).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     d['models']['ecmwf'].append({'valid_time': vt, 'wind_kt': kt + 1})
     d['models']['gfs'].append({'valid_time': vt, 'wind_kt': kt - 1})
@@ -84,6 +89,20 @@ class Evaluate(unittest.TestCase):
     def test_calm_forecast_light(self):
         # 21 Nov: vane drifted 131 degrees in a real calm, forecast 4 kt
         self.assertFalse(self.check(0, [200, 330], 4))
+
+    def test_stale_forecast(self):
+        # a model whose forecast was made two days ago is ignored
+        with tempfile.TemporaryDirectory() as d:
+            write_logs(d, T0, 150, 0, [250, 300], 12)
+            for path in glob.glob(os.path.join(d, 'forecasts', '*', '*', '*.json')):
+                with open(path) as f:
+                    s = json.load(f)
+                s['issued'] = {'ecmwf': '2026-11-26T00:00:00Z'}
+                with open(path, 'w') as f:
+                    json.dump(s, f)
+            now = epoch(T0 + timedelta(minutes=149))
+            self.assertEqual(model_forecast(d, now), [])
+            self.assertFalse(aw.evaluate(aw.read_rows(d, now, aw.WINDOW_S), model_forecast(d, now))[0])
 
     def test_no_forecast(self):
         with tempfile.TemporaryDirectory() as d:

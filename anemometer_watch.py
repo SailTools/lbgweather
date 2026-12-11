@@ -34,6 +34,8 @@ MIN_SPAN_FRACTION = 5 / 6
 MIN_DIR_SPREAD = 45
 # the models run a knot or two below the BOM forecast this was first tuned on
 MIN_FORECAST_KT = 7
+# Open-Meteo is fetched hourly; a forecast older than this is an outage
+MAX_FORECAST_AGE_S = 36 * 3600
 
 
 def read_rows(log_dir, now, window, suffix=''):
@@ -61,7 +63,8 @@ def read_rows(log_dir, now, window, suffix=''):
 
 def read_forecast(forecast_dir, now, window):
     """Forecast wind (kt) of every model point valid in the last window
-    seconds, from the archive day summaries."""
+    seconds, from the archive day summaries, skipping models whose forecast
+    was made more than MAX_FORECAST_AGE_S before now."""
     start = datetime.fromtimestamp(now - window, timezone.utc)
     end = datetime.fromtimestamp(now, timezone.utc)
     vals = []
@@ -71,10 +74,21 @@ def read_forecast(forecast_dir, now, window):
         day += timedelta(days=1)
         try:
             with open(path) as f:
-                models = json.load(f).get('models') or {}
+                summary = json.load(f)
+            models = summary.get('models') or {}
+            issued = summary.get('issued') or {}
         except (OSError, ValueError, AttributeError):
             continue
-        for points in models.values():
+        for name, points in models.items():
+            # a model whose fetch has been failing leaves its old forecast in
+            # the summary; an old windy forecast must not raise an alarm
+            try:
+                made = datetime.strptime(issued[name], '%Y-%m-%dT%H:%M:%SZ').replace(
+                    tzinfo=timezone.utc)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if (end - made).total_seconds() > MAX_FORECAST_AGE_S:
+                continue
             for p in points if isinstance(points, list) else []:
                 try:
                     t = datetime.strptime(p['valid_time'], '%Y-%m-%dT%H:%M:%SZ').replace(
