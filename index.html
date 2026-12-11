@@ -2214,7 +2214,8 @@
                 const data = await response.json();
                 // the logger refuses old issues; check here too in case it stops
                 const issued = Date.parse(data.issue_time);
-                if (!(Date.now() - issued < 3 * 86400e3)) throw new Error('BOM forecast is out of date');
+                const age = Date.now() - issued;
+                if (!(age < 3 * 86400e3 && age > -600e3)) throw new Error('BOM forecast is out of date');
                 // the cron copy may be stale, so drop past days and label by date
                 const today = getTodayCanberra();
                 const [ty, tm, td] = today.split('-').map(Number);
