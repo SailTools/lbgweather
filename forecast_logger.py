@@ -92,6 +92,9 @@ def open_meteo_get(params):
 BOM_FTP_URL = "ftp://ftp.bom.gov.au/anon/gen/fwo/IDN10035.xml"
 BOM_TEXT_AAC = "NSW_ME006"      # Canberra: the full forecast text, with wind
 BOM_PRECIS_AAC = "NSW_PT027"    # Canberra: min/max, precis, rain chance, icon
+# the file is reissued several times a day and covers 7 days
+BOM_MAX_AGE_S = 2 * 86400
+BOM_MIN_DAYS = 5
 # forecast_icon_code -> the API's icon_descriptor names, as the web UI uses
 BOM_ICONS = {1: 'sunny', 2: 'clear', 3: 'partly_cloudy', 4: 'cloudy', 6: 'haze',
              8: 'light_rain', 9: 'wind', 10: 'fog', 11: 'shower', 12: 'rain',
@@ -227,7 +230,32 @@ def parse_bom_daily(xml_text):
             'rain': {'chance': d.get('rain_chance')},
         })
     issue = root.findtext('amoc/issue-time-utc')
+    # a restructured file must not replace the last good one with blanks
+    if sum(1 for d in data if d['extended_text']) < BOM_MIN_DAYS:
+        raise ValueError('forecast text for under %d days' % BOM_MIN_DAYS)
+    if sum(1 for d in data if d['temp_max'] is not None) < BOM_MIN_DAYS:
+        raise ValueError('temperatures for under %d days' % BOM_MIN_DAYS)
+    try:
+        issued = datetime.strptime(issue or '', '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise ValueError('bad issue time %r' % issue)
+    age = (datetime.now(timezone.utc) - issued).total_seconds()
+    if age > BOM_MAX_AGE_S:
+        raise ValueError('issued %s, %.1f days ago' % (issue, age / 86400))
     return {'issue_time': issue, 'source': BOM_FTP_URL, 'data': data}
+
+
+def keep_today_temps(daily, old):
+    """BOM's late-afternoon and evening issues drop the rest of today's min
+    and max; keep them from the previous issue for the same day."""
+    prev = {d.get('date'): d for d in (old or {}).get('data', []) if isinstance(d, dict)}
+    for d in daily['data']:
+        p = prev.get(d['date'])
+        if p:
+            for k in ('temp_min', 'temp_max'):
+                if d[k] is None and isinstance(p.get(k), int):
+                    d[k] = p[k]
+    return daily
 
 
 def fetch_bom_daily():
@@ -413,12 +441,13 @@ def write_day_summary(date, fresh=None):
     Open-Meteo models use the fresh fetch if given, else the last archived line.
     BOM uses the archived line with most points: its rolling window means later
     issues lose the earlier hours of the day."""
-    models = {}
+    models, issued = {}, {}
     for model_name in list(OPEN_METEO_MODELS) + ['bom']:
         if model_name != 'bom' and fresh and model_name in fresh:
             points = group_forecasts_by_date(fresh[model_name]['forecasts']).get(date)
             if points:
                 models[model_name] = points
+                issued[model_name] = fresh[model_name]['issue_time']
                 continue
         lines = read_archive_lines(model_name, date)
         if model_name == 'bom' and not any(
@@ -434,12 +463,15 @@ def write_day_summary(date, fresh=None):
             best = lines[-1]
         if best.get('forecasts'):
             models[model_name] = best['forecasts']
+            issued[model_name] = best.get('issue_time')
     if not models:
         return
     path = os.path.join(ARCHIVE_DIR, date.strftime('%Y'), date.strftime('%m'),
                         date.strftime('%d') + '.json')
+    # issued: when each model's forecast was made, so readers can tell an
+    # archived fallback from a fresh fetch
     write_json_atomic(path, {'updated': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-                             'models': models})
+                             'issued': issued, 'models': models})
 
 
 def backfill_summaries():
@@ -696,14 +728,16 @@ def main():
 
     # BOM daily forecast, served as-is so the web UI needs no third-party fetch
     try:
-        daily = fetch_bom_daily()
-        if daily['data']:
-            os.makedirs(LATEST_DIR, exist_ok=True)
-            write_json_atomic(os.path.join(LATEST_DIR, 'bom_daily.json'), daily)
-            print(f"  BOM daily: {len(daily['data'])} days (issue: {daily['issue_time']})")
-        else:
-            print("  BOM daily: no data available")
-            failed.append('BOM daily')
+        path = os.path.join(LATEST_DIR, 'bom_daily.json')
+        try:
+            with open(path) as f:
+                old = json.load(f)
+        except (OSError, ValueError):
+            old = None
+        daily = keep_today_temps(fetch_bom_daily(), old)
+        os.makedirs(LATEST_DIR, exist_ok=True)
+        write_json_atomic(path, daily)
+        print(f"  BOM daily: {len(daily['data'])} days (issue: {daily['issue_time']})")
     except Exception as e:
         print(f"  BOM daily error: {e}")
         failed.append('BOM daily')
