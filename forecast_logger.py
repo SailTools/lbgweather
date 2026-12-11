@@ -95,6 +95,8 @@ BOM_PRECIS_AAC = "NSW_PT027"    # Canberra: min/max, precis, rain chance, icon
 # the file is reissued several times a day and covers 7 days
 BOM_MAX_AGE_S = 2 * 86400
 BOM_MIN_DAYS = 5
+# how far in the future an issue time may be (clock differences)
+CLOCK_SKEW_S = 600
 # forecast_icon_code -> the API's icon_descriptor names, as the web UI uses
 BOM_ICONS = {1: 'sunny', 2: 'clear', 3: 'partly_cloudy', 4: 'cloudy', 6: 'haze',
              8: 'light_rain', 9: 'wind', 10: 'fog', 11: 'shower', 12: 'rain',
@@ -231,27 +233,34 @@ def parse_bom_daily(xml_text):
         })
     issue = root.findtext('amoc/issue-time-utc')
     # a restructured file must not replace the last good one with blanks
-    if sum(1 for d in data if d['extended_text']) < BOM_MIN_DAYS:
-        raise ValueError('forecast text for under %d days' % BOM_MIN_DAYS)
-    if sum(1 for d in data if d['temp_max'] is not None) < BOM_MIN_DAYS:
-        raise ValueError('temperatures for under %d days' % BOM_MIN_DAYS)
+    # days with both the text and a max (the evening issue's first period,
+    # the rest of today, has no max)
+    complete = sum(1 for i, d in enumerate(data)
+                   if d['extended_text'] and (d['temp_max'] is not None or i == 0))
+    if complete < BOM_MIN_DAYS:
+        raise ValueError('forecast text and temperatures for only %d days' % complete)
     try:
         issued = datetime.strptime(issue or '', '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
     except ValueError:
         raise ValueError('bad issue time %r' % issue)
     age = (datetime.now(timezone.utc) - issued).total_seconds()
-    if age > BOM_MAX_AGE_S:
+    if age > BOM_MAX_AGE_S or age < -CLOCK_SKEW_S:
         raise ValueError('issued %s, %.1f days ago' % (issue, age / 86400))
     return {'issue_time': issue, 'source': BOM_FTP_URL, 'data': data}
 
 
 def keep_today_temps(daily, old):
     """BOM's late-afternoon and evening issues drop the rest of today's min
-    and max; keep them from the previous issue for the same day."""
-    prev = {d.get('date'): d for d in (old or {}).get('data', []) if isinstance(d, dict)}
+    and max; keep today's (only) from the previous issue. A malformed old file
+    is ignored."""
+    today = datetime.now(CANBERRA_TZ).date()
+    key = datetime(today.year, today.month, today.day, tzinfo=CANBERRA_TZ).astimezone(
+        timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    old_days = old.get('data') if isinstance(old, dict) else None
+    p = next((d for d in old_days if isinstance(d, dict) and d.get('date') == key),
+             None) if isinstance(old_days, list) else None
     for d in daily['data']:
-        p = prev.get(d['date'])
-        if p:
+        if p and d['date'] == key:
             for k in ('temp_min', 'temp_max'):
                 if d[k] is None and isinstance(p.get(k), int):
                     d[k] = p[k]
