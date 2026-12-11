@@ -36,6 +36,7 @@ MIN_DIR_SPREAD = 45
 MIN_FORECAST_KT = 7
 # Open-Meteo is fetched hourly; a forecast older than this is an outage
 MAX_FORECAST_AGE_S = 36 * 3600
+CLOCK_SKEW_S = 600
 
 
 def read_rows(log_dir, now, window, suffix=''):
@@ -87,7 +88,8 @@ def read_forecast(forecast_dir, now, window):
                     tzinfo=timezone.utc)
             except (KeyError, TypeError, ValueError):
                 continue
-            if (end - made).total_seconds() > MAX_FORECAST_AGE_S:
+            # (a forecast "made" in the future is a bad timestamp)
+            if not -CLOCK_SKEW_S <= (end - made).total_seconds() <= MAX_FORECAST_AGE_S:
                 continue
             for p in points if isinstance(points, list) else []:
                 try:
