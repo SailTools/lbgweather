@@ -609,15 +609,15 @@
 
     <div class="model-selector">
         <div class="model-picker">
-            <span class="model-picker-label" id="modelPickerLabel">Forecast: <span id="modelPickerText">BOM, ECMWF</span></span>
+            <span class="model-picker-label" id="modelPickerLabel">Forecast: <span id="modelPickerText">ECMWF</span></span>
             <div class="model-picker-dropdown" id="modelPickerDropdown">
                 <label class="model-checkbox ecmwf">
                     <input type="checkbox" id="model-ecmwf" checked>
                     <span>ECMWF</span>
                 </label>
                 <label class="model-checkbox bom">
-                    <input type="checkbox" id="model-bom" checked>
-                    <span>BOM</span>
+                    <input type="checkbox" id="model-bom">
+                    <span title="BOM stopped serving its hourly forecast on 9 Dec 2026">BOM (until 9 Dec 2026)</span>
                 </label>
                 <label class="model-checkbox gfs">
                     <input type="checkbox" id="model-gfs">
@@ -817,12 +817,12 @@
         <p style="margin-top: 10px; font-size: 0.85em;">
             Forecast models:
             <a href="https://www.ecmwf.int/" style="color: #3498db;">ECMWF</a>,
-            <a href="http://www.bom.gov.au/" style="color: #3498db;">BOM</a> (Australia),
             <a href="https://www.ncei.noaa.gov/products/weather-climate-models/global-forecast" style="color: #3498db;">GFS</a> (NOAA),
             <a href="https://www.dwd.de/" style="color: #3498db;">ICON</a> (DWD),
             <a href="https://weather.gc.ca/" style="color: #3498db;">GEM</a> (ECCC),
             <a href="https://www.jma.go.jp/" style="color: #3498db;">JMA</a> (Japan)
-            via <a href="https://open-meteo.com/" style="color: #3498db;">Open-Meteo</a>
+            via <a href="https://open-meteo.com/" style="color: #3498db;">Open-Meteo</a>;
+            daily forecast from the <a href="http://www.bom.gov.au/" style="color: #3498db;">Bureau of Meteorology</a>
         </p>
         <p style="margin-top: 10px; font-size: 0.85em;">
             <a href="https://github.com/tridge/lbgweather" style="color: #3498db;">Source on GitHub</a>
@@ -980,11 +980,16 @@
             if (saved) {
                 try {
                     const v = JSON.parse(saved);
-                    if (Array.isArray(v)) return v.filter(m => typeof m === 'string');
+                    if (Array.isArray(v)) {
+                        const models = v.filter(m => typeof m === 'string');
+                        // BOM has no forecasts after 9 Dec 2026, so a BOM-only
+                        // choice also gets ECMWF
+                        if (!models.some(m => m !== 'bom')) models.push('ecmwf');
+                        return models;
+                    }
                 } catch (e) {}
-                return ['bom'];
             }
-            return ['ecmwf', 'bom']; // Default
+            return ['ecmwf']; // Default
         }
 
         function saveSelectedModels(models) {
@@ -1197,21 +1202,32 @@
         // Cache weather data so we can re-render on chart resize
         let _weatherCache = { data: [], dateStr: '' };
 
-        async function fetchWeatherData(bomForecasts) {
-            let weatherData = [];
+        async function fetchWeatherData(bomForecasts, dateStr) {
+            // archived BOM hourly forecasts (until 9 Dec 2026) have icons
             if (bomForecasts && bomForecasts.length > 0 && bomForecasts[0].icon) {
-                weatherData = bomForecasts;
-            } else {
-                // latest BOM hourly forecast, written by forecast_logger.py
-                try {
-                    const resp = await fetch('forecasts/latest/bom.json', NO_CACHE);
-                    if (resp.ok) {
-                        const data = await resp.json();
-                        weatherData = mapArchivedPoints(data.forecasts || []);
-                    }
-                } catch (e) {}
+                return bomForecasts;
             }
-            return weatherData;
+            // otherwise ECMWF from the weekly forecast, keyed by Canberra date
+            // and hour rather than Date objects (its times are wall-clock)
+            try {
+                const resp = await fetch('forecasts/latest/weekly.json', NO_CACHE);
+                if (!resp.ok) return [];
+                const w = await resp.json();
+                const m = w.models?.ecmwf;
+                if (!m || !Array.isArray(w.time)) return [];
+                const out = [];
+                w.time.forEach((t, i) => {
+                    if (t.slice(0, 10) !== dateStr) return;
+                    out.push({
+                        localDate: dateStr, hour: parseInt(t.slice(11, 13)),
+                        temp: m.temp?.[i] ?? null, code: m.code?.[i] ?? null,
+                        isDay: m.day?.[i] !== 0,
+                    });
+                });
+                return out;
+            } catch (e) {
+                return [];
+            }
         }
 
         function renderWeatherStrip() {
@@ -1239,6 +1255,10 @@
             const forecastByHour = {};
             if (_weatherCache.data.length > 0) {
                 _weatherCache.data.forEach(f => {
+                    if (f.localDate) {
+                        if (f.localDate === dateStr) forecastByHour[f.hour] = f;
+                        return;
+                    }
                     if (formatDate(new Date(f.time)) !== dateStr) return;
                     const hr = parseInt(new Date(f.time).toLocaleTimeString('en-AU', {
                         timeZone: 'Australia/Sydney', hour: 'numeric', hour12: false
@@ -1269,7 +1289,8 @@
 
                 const temp = tempVal != null ? `${tempVal}°` : '';
                 const tempStyle = isActual ? 'color:#2c3e50' : 'color:#b0b0b0;font-style:italic';
-                const emoji = forecast ? weatherEmoji(forecast.icon, forecast.is_night) : '';
+                const emoji = !forecast ? '' : forecast.localDate ?
+                    wmoEmoji(forecast.code, forecast.isDay) : weatherEmoji(forecast.icon, forecast.is_night);
                 const hourLabel = t.toLocaleTimeString('en-AU', {
                     timeZone: 'Australia/Sydney', hour: 'numeric', hour12: true
                 }).replace(' ', '');
@@ -1283,7 +1304,7 @@
             const dateStr = document.getElementById('dateSelect').value || getTodayCanberra();
             forecastData = await fetchArchivedForecasts(dateStr);
             if (currentData.length > 0 || Object.keys(forecastData).length > 0) {
-                _weatherCache = { data: await fetchWeatherData(forecastData.bom || []), dateStr };
+                _weatherCache = { data: await fetchWeatherData(forecastData.bom || [], dateStr), dateStr };
                 createWindChart(currentData, forecastData, dateStr);
                 createDirectionChart(currentData, forecastData, dateStr);
             }
@@ -1893,7 +1914,7 @@
                     clearStats();
                 }
 
-                const weatherData = await fetchWeatherData(forecastData.bom || []);
+                const weatherData = await fetchWeatherData(forecastData.bom || [], dateStr);
                 if (stale()) return;
                 _weatherCache = { data: weatherData, dateStr };
                 createWindChart(currentData, forecastData, dateStr);
@@ -2160,7 +2181,7 @@
         }
 
         // BOM Daily Forecast
-        // fetched hourly from the BOM API by forecast_logger.py
+        // fetched hourly from the BOM FTP service by forecast_logger.py
         const BOM_API = 'forecasts/latest/bom_daily.json';
 
         function convertWindToKnots(text) {
