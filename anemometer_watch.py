@@ -11,17 +11,19 @@ Stuck means, over the last --window seconds of wind_logs/:
   - every speed and gust reading exactly 0
   - the vane moved through at least --min-dir-spread degrees (in a real calm
     the vane sits still)
-  - the BOM forecast averaged at least --min-forecast kt
+  - the model forecasts (forecasts/archive day summaries, written by
+    forecast_logger.py) averaged at least --min-forecast kt
 
 One mail when it starts, a daily reminder while it lasts, one on recovery.
 """
 
 import argparse
 import csv
+import json
 import os
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import feed_watch as fw
 
@@ -30,7 +32,8 @@ MIN_SAMPLES = 100
 # the samples must span this fraction of the window
 MIN_SPAN_FRACTION = 5 / 6
 MIN_DIR_SPREAD = 45
-MIN_FORECAST_KT = 8
+# the models run a knot or two below the BOM forecast this was first tuned on
+MIN_FORECAST_KT = 7
 
 
 def read_rows(log_dir, now, window, suffix=''):
@@ -54,6 +57,34 @@ def read_rows(log_dir, now, window, suffix=''):
             pass
         day += timedelta(days=1)
     return rows
+
+
+def read_forecast(forecast_dir, now, window):
+    """Forecast wind (kt) of every model point valid in the last window
+    seconds, from the archive day summaries."""
+    start = datetime.fromtimestamp(now - window, timezone.utc)
+    end = datetime.fromtimestamp(now, timezone.utc)
+    vals = []
+    day = datetime.fromtimestamp(now - window, fw.TZ).date()
+    while day <= datetime.fromtimestamp(now, fw.TZ).date():
+        path = os.path.join(forecast_dir, day.strftime('%Y/%m/%d') + '.json')
+        day += timedelta(days=1)
+        try:
+            with open(path) as f:
+                models = json.load(f).get('models') or {}
+        except (OSError, ValueError, AttributeError):
+            continue
+        for points in models.values():
+            for p in points if isinstance(points, list) else []:
+                try:
+                    t = datetime.strptime(p['valid_time'], '%Y-%m-%dT%H:%M:%SZ').replace(
+                        tzinfo=timezone.utc)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                v = num(p.get('wind_kt'))
+                if start <= t <= end and v is not None:
+                    vals.append(v)
+    return vals
 
 
 def num(v):
@@ -81,14 +112,15 @@ def span_s(rows):
     return (ts[1] - ts[0]).total_seconds()
 
 
-def evaluate(rows, bom_rows, min_samples=MIN_SAMPLES,
+def evaluate(rows, forecast, min_samples=MIN_SAMPLES,
              min_dir_spread=MIN_DIR_SPREAD, min_forecast=MIN_FORECAST_KT,
              min_span=WINDOW_S * MIN_SPAN_FRACTION):
-    """Return (stuck, problem text, facts dict)."""
+    """Return (stuck, problem text, facts dict). forecast is a list of
+    forecast wind speeds (kt) for the window."""
     speeds = [num(r.get('wind_kt')) for r in rows]
     gusts = [num(r.get('wind_gust_kt')) for r in rows]
     dirs = [x for x in (num(r.get('wind_dir')) for r in rows) if x is not None]
-    fc = [x for x in (num(r.get('bom_wind_kt')) for r in bom_rows) if x is not None]
+    fc = [x for x in forecast if x is not None]
     facts = {
         'samples': len(rows),
         'max_speed_kt': max((x for x in speeds + gusts if x is not None), default=None),
@@ -104,7 +136,7 @@ def evaluate(rows, bom_rows, min_samples=MIN_SAMPLES,
     problem = None
     if stuck:
         problem = ('wind speed has read exactly 0 kt for %d samples while the '
-                   'vane moved through %d&deg; and BOM forecast %.0f kt - the '
+                   'vane moved through %d&deg; and the models forecast %.0f kt - the '
                    'anemometer cups or their cable have probably failed'
                    % (facts['samples'], facts['dir_spread'], facts['forecast_kt']))
     return stuck, problem, facts
@@ -126,6 +158,7 @@ def body_html(problem, facts, window, recovered):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--log-dir', default='wind_logs')
+    p.add_argument('--forecast-dir', default='forecasts/archive')
     p.add_argument('--state', default='anemometer_state.json')
     p.add_argument('--email-list', default=None)
     p.add_argument('--window', type=int, default=WINDOW_S)
@@ -139,8 +172,8 @@ def main(argv=None):
 
     now = args.now if args.now is not None else time.time()
     rows = read_rows(args.log_dir, now, args.window)
-    bom_rows = read_rows(args.log_dir, now, args.window, '_bom')
-    stuck, problem, facts = evaluate(rows, bom_rows, args.min_samples,
+    forecast = read_forecast(args.forecast_dir, now, args.window)
+    stuck, problem, facts = evaluate(rows, forecast, args.min_samples,
                                      args.min_dir_spread, args.min_forecast,
                                      args.window * MIN_SPAN_FRACTION)
     if not args.quiet:

@@ -31,10 +31,11 @@ ExecStart=/usr/bin/python3 /home/lbgweather/lib/cyc/feed_watch.py \
     --email-list /home/lbgweather/wind/notify_direct.txt \
     --label "direct 1-minute feed" \
     --warn-age 180 --alarm-age 600 --min-interval 1800 --quiet
-# Speed stuck at exactly 0 while the vane moves and BOM forecasts wind: the
-# feed looks healthy but the cups or their cable have failed.
+# Speed stuck at exactly 0 while the vane moves and the models forecast wind:
+# the feed looks healthy but the cups or their cable have failed.
 ExecStart=/usr/bin/python3 /home/lbgweather/lib/cyc/anemometer_watch.py \
     --log-dir /home/lbgweather/wind/wind_logs \
+    --forecast-dir /home/lbgweather/wind/forecasts/archive \
     --state /home/lbgweather/var/cyc_ingest/anemometer_state.json \
     --email-list /home/lbgweather/wind/notify_direct.txt --quiet
 TimeoutStartSec=120

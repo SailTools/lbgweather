@@ -3,10 +3,12 @@
 
 import contextlib
 import io
+import json
 import os
+import shutil
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import anemometer_watch as aw
 import feed_watch as fw
@@ -15,27 +17,46 @@ T0 = datetime(2026, 11, 28, 12, 0)
 
 
 def write_logs(root, start, minutes, speed, dirs, forecast):
-    """Write per-minute wind and BOM rows starting at start."""
+    """Write per-minute wind rows starting at start, and hourly model
+    forecasts into root/forecasts (merged with any already there)."""
     files = {}
     for i in range(minutes):
         ts = start + timedelta(minutes=i)
-        base = os.path.join(root, ts.strftime('%Y/%m/%d'))
-        os.makedirs(os.path.dirname(base), exist_ok=True)
-        stamp = ts.strftime('%Y-%m-%d %H:%M:%S')
-        d = dirs[i % len(dirs)]
-        for suffix, header, row in (
-                ('', 'timestamp,wind_kt,wind_avg_kt,wind_dir,wind_gust_kt,temp_c,humidity',
-                 '%s,%s,%s,%d,%s,20,50' % (stamp, speed, speed, d, speed)),
-                ('_bom', 'timestamp,bom_wind_kt,bom_gust_kt,bom_wind_dir',
-                 '%s,%s,%s,270' % (stamp, forecast, forecast + 6))):
-            path = base + suffix + '.csv'
-            if path not in files:
-                files[path] = open(path, 'a')
-                if files[path].tell() == 0:
-                    files[path].write(header + '\n')
-            files[path].write(row + '\n')
+        path = os.path.join(root, ts.strftime('%Y/%m/%d') + '.csv')
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if path not in files:
+            files[path] = open(path, 'a')
+            if files[path].tell() == 0:
+                files[path].write('timestamp,wind_kt,wind_avg_kt,wind_dir,wind_gust_kt,temp_c,humidity\n')
+        files[path].write('%s,%s,%s,%d,%s,20,50\n' % (
+            ts.strftime('%Y-%m-%d %H:%M:%S'), speed, speed, dirs[i % len(dirs)], speed))
     for f in files.values():
         f.close()
+    hour = start.replace(minute=0, second=0)
+    while hour <= start + timedelta(minutes=minutes - 1):
+        if hour >= start:
+            write_forecast(root, hour, forecast)
+        hour += timedelta(hours=1)
+
+
+def write_forecast(root, local_hour, kt):
+    """Two models' forecast for one local hour, in a day summary."""
+    path = os.path.join(root, 'forecasts', local_hour.strftime('%Y/%m/%d') + '.json')
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except OSError:
+        d = {'models': {'ecmwf': [], 'gfs': []}}
+    vt = local_hour.replace(tzinfo=fw.TZ).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    d['models']['ecmwf'].append({'valid_time': vt, 'wind_kt': kt + 1})
+    d['models']['gfs'].append({'valid_time': vt, 'wind_kt': kt - 1})
+    with open(path, 'w') as f:
+        json.dump(d, f)
+
+
+def model_forecast(d, now, window=aw.WINDOW_S):
+    return aw.read_forecast(os.path.join(d, 'forecasts'), now, window)
 
 
 def epoch(dt):
@@ -52,8 +73,7 @@ class Evaluate(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             write_logs(d, T0, minutes, speed, dirs, forecast)
             now = epoch(T0 + timedelta(minutes=minutes - 1))
-            return aw.evaluate(aw.read_rows(d, now, aw.WINDOW_S),
-                               aw.read_rows(d, now, aw.WINDOW_S, '_bom'))[0]
+            return aw.evaluate(aw.read_rows(d, now, aw.WINDOW_S), model_forecast(d, now))[0]
 
     def test_stuck(self):
         self.assertTrue(self.check(0, [250, 300, 280], 12))
@@ -64,6 +84,13 @@ class Evaluate(unittest.TestCase):
     def test_calm_forecast_light(self):
         # 21 Nov: vane drifted 131 degrees in a real calm, forecast 4 kt
         self.assertFalse(self.check(0, [200, 330], 4))
+
+    def test_no_forecast(self):
+        with tempfile.TemporaryDirectory() as d:
+            write_logs(d, T0, 150, 0, [250, 300], 12)
+            shutil.rmtree(os.path.join(d, 'forecasts'))
+            now = epoch(T0 + timedelta(minutes=149))
+            self.assertFalse(aw.evaluate(aw.read_rows(d, now, aw.WINDOW_S), model_forecast(d, now))[0])
 
     def test_reading(self):
         self.assertFalse(self.check(0.9, [250, 300], 12))
@@ -76,8 +103,7 @@ class Evaluate(unittest.TestCase):
             write_logs(d, T0, 150, 0, [250, 300], 12)
             write_logs(d, T0 + timedelta(minutes=150), 30, 10, [250], 12)
             now = epoch(T0 + timedelta(minutes=149))
-            self.assertTrue(aw.evaluate(aw.read_rows(d, now, aw.WINDOW_S),
-                                        aw.read_rows(d, now, aw.WINDOW_S, '_bom'))[0])
+            self.assertTrue(aw.evaluate(aw.read_rows(d, now, aw.WINDOW_S), model_forecast(d, now))[0])
 
     def test_spans_midnight(self):
         with tempfile.TemporaryDirectory() as d:
@@ -92,6 +118,7 @@ class Alerts(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             aw.main(['--log-dir', d, '--state', os.path.join(d, 'st.json'),
+                     '--forecast-dir', os.path.join(d, 'forecasts'),
                      '--now', str(epoch(dt)), '--no-mail', '--quiet'])
         return out.getvalue()
 
@@ -128,12 +155,12 @@ class Alerts(unittest.TestCase):
     def test_burst_after_gap_not_enough(self):
         with tempfile.TemporaryDirectory() as d:
             write_logs(d, T0 + timedelta(minutes=60), 120, 0, [250, 300], 12)
-            rows = aw.read_rows(d, epoch(T0 + timedelta(minutes=179)), aw.WINDOW_S)
-            self.assertTrue(aw.evaluate(rows, aw.read_rows(d, epoch(T0 + timedelta(minutes=179)),
-                                                           aw.WINDOW_S, '_bom'))[0])
+            now = epoch(T0 + timedelta(minutes=179))
+            rows = aw.read_rows(d, now, aw.WINDOW_S)
+            self.assertTrue(aw.evaluate(rows, model_forecast(d, now))[0])
             # the same samples squeezed into 50 minutes are not two hours of evidence
             rows = rows[-50:] * 3
-            self.assertFalse(aw.evaluate(rows, [{'bom_wind_kt': '12'}])[0])
+            self.assertFalse(aw.evaluate(rows, [12])[0])
 
 
     def test_short_window(self):
@@ -143,6 +170,7 @@ class Alerts(unittest.TestCase):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 aw.main(['--log-dir', d, '--state', os.path.join(d, 'st.json'),
+                         '--forecast-dir', os.path.join(d, 'forecasts'),
                          '--now', str(epoch(T0 + timedelta(minutes=69))), '--no-mail',
                          '--window', '3600', '--min-samples', '50'])
             self.assertIn('STUCK', out.getvalue())
