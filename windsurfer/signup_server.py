@@ -338,6 +338,21 @@ class Handler(BaseHTTPRequestHandler):
                     pass
         return peer, peer
 
+    def recover_db(self):
+        """After a database error: the connection is shared by every request,
+        so if it is still inside a transaction (a failed ROLLBACK) every later
+        request would fail. Try again, else exit for systemd to restart us."""
+        with self.server.db_lock:
+            db = self.server.db
+            if db.in_transaction:
+                try:
+                    db.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
+            if db.in_transaction:
+                print('database connection stuck in a transaction; exiting', flush=True)
+                os._exit(1)
+
     def read_body(self, length):
         """Read the body within BODY_DEADLINE overall, not just per read."""
         deadline = time.monotonic() + BODY_DEADLINE
@@ -432,6 +447,7 @@ class Handler(BaseHTTPRequestHandler):
                     db.execute('ROLLBACK')
                     raise
         except sqlite3.Error:
+            self.recover_db()
             return self.error(500, 'Sorry, the sign-up could not be saved. Please try again.')
         if isinstance(res, tuple):
             return self.error(*res)
@@ -593,6 +609,7 @@ class AdminHandler(Handler):
                     if body:
                         return self.send_page(200, body)
         except sqlite3.Error:
+            self.recover_db()
             return self.send_page(500, self.page('Error', '<p>Database error</p>', '/windsurfing/admin/'))
         self.not_found()
 
@@ -644,6 +661,7 @@ class AdminHandler(Handler):
                     if sc.delete_signup(self.server.db, int(m.group(1))):
                         return self.redirect('../')
         except sqlite3.Error:
+            self.recover_db()
             return self.send_page(500, self.page('Error', '<p>Database error</p>', '/windsurfing/admin/'))
         self.not_found()
 
@@ -868,9 +886,8 @@ class AdminHandler(Handler):
             done = db.execute('SELECT lesson_id FROM lesson_form_tokens WHERE token=?',
                               (vals['token'],)).fetchone()
             if done:
-                exists = db.execute('SELECT 1 FROM lessons WHERE id=?', (done[0],)).fetchone()
-                # (to the list if it has since been deleted)
-                return f'{done[0]}' if exists else './'
+                # lesson_id 0: the lesson has since been deleted
+                return f'{done[0]}' if done[0] else './'
         elif not db.execute('SELECT 1 FROM lessons WHERE id=?', (lid,)).fetchone():
             return self.not_found
         elif vals['rev'] != self.session_rev(lid):
@@ -907,6 +924,8 @@ class AdminHandler(Handler):
         try:
             db.execute('DELETE FROM lesson_students WHERE lesson_id=?', (lid,))
             n = db.execute('DELETE FROM lessons WHERE id=?', (lid,)).rowcount
+            # keep the token, but not the id: SQLite can reuse it for a new lesson
+            db.execute('UPDATE lesson_form_tokens SET lesson_id=0 WHERE lesson_id=?', (lid,))
             db.execute('COMMIT')
         except BaseException:
             db.execute('ROLLBACK')

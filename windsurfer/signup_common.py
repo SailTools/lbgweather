@@ -89,7 +89,8 @@ CREATE TABLE IF NOT EXISTS lesson_students (
 CREATE INDEX IF NOT EXISTS lesson_students_signup ON lesson_students(signup_id);
 -- the one-time token of the form that created each lesson, so a resubmitted
 -- form doesn't record the lesson twice; kept (no foreign key) after the
--- lesson is deleted, so a late resubmission doesn't bring it back
+-- lesson is deleted (lesson_id then 0), so a late resubmission doesn't bring
+-- it back
 CREATE TABLE IF NOT EXISTS lesson_form_tokens (
     token TEXT PRIMARY KEY,
     lesson_id INTEGER NOT NULL

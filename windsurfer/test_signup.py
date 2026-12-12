@@ -243,9 +243,16 @@ class SignupTest(unittest.TestCase):
         self.assertEqual(self.admin_get(f'/admin/sessions/{lid}')[0], 404)
         self.assertEqual(self.admin_post(f'/admin/sessions/{lid}/edit', {'date': '2026-12-01',
                                                                          'notes': 'x'})[0], 404)
-        # a late resubmission of the deleted lesson's form doesn't bring it back
+        # a late resubmission of the deleted lesson's form doesn't bring it
+        # back, nor open a new lesson that reused its id
+        token2 = self.form_field('/admin/sessions/new', 'token')
+        st, loc, _ = self.admin_post('/admin/sessions/new', {'date': '2026-12-14', 'notes': 'Next',
+                                                            'token': token2})
+        self.assertEqual(st, 303)
         self.assertEqual(self.admin_post('/admin/sessions/new', new)[:2], (303, './'))
         self.assertNotIn('Light NW', self.admin_get('/admin/sessions/')[2])
+        self.assertEqual(self.admin_post('/admin/sessions/new', {'date': '2026-12-14', 'notes': 'Next',
+                                                                 'token': token2})[:2], (303, loc))
 
     def test_old_lesson_tokens_migrated(self):
         with tempfile.TemporaryDirectory() as d:
@@ -286,6 +293,32 @@ class SignupTest(unittest.TestCase):
         self.assertFalse(res['ok'])
         # and the connection is usable afterwards (no transaction left open)
         self.assertEqual(self.post(self.adult(email='dberr2@example.com'))[0], 200)
+
+    def test_failed_rollback_exits(self):
+        # a connection left inside a transaction would fail every later request
+        real = self.srv.db
+
+        class NoRollback:
+            def __getattr__(s, k):
+                return getattr(real, k)
+
+            def execute(s, sql, *a):
+                if sql == 'ROLLBACK':
+                    raise sqlite3.OperationalError('disk I/O error')
+                return real.execute(sql, *a)
+        orig_store, orig_exit = ss.Handler.store, ss.os._exit
+        exits = []
+        ss.Handler.store = lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError('locked'))
+        ss.os._exit = exits.append
+        self.srv.db = NoRollback()
+        try:
+            st, _ = self.post(self.adult(email='rb@example.com'))
+        finally:
+            self.srv.db = real
+            ss.Handler.store, ss.os._exit = orig_store, orig_exit
+            if real.in_transaction:
+                real.execute('ROLLBACK')
+        self.assertEqual((st, exits), (500, [1]))
 
     def test_public_has_no_admin(self):
         c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
