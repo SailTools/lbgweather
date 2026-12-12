@@ -422,14 +422,17 @@ class Handler(BaseHTTPRequestHandler):
 
         # one transaction, so an admin deleting the sign-up this duplicates
         # can't leave duplicate_of pointing at nothing
-        with self.server.db_lock:
-            db.execute('BEGIN IMMEDIATE')
-            try:
-                res = self.store(db, rec, request_sha, peer, ip)
-                db.execute('COMMIT')
-            except BaseException:
-                db.execute('ROLLBACK')
-                raise
+        try:
+            with self.server.db_lock:
+                db.execute('BEGIN IMMEDIATE')
+                try:
+                    res = self.store(db, rec, request_sha, peer, ip)
+                    db.execute('COMMIT')
+                except BaseException:
+                    db.execute('ROLLBACK')
+                    raise
+        except sqlite3.Error:
+            return self.error(500, 'Sorry, the sign-up could not be saved. Please try again.')
         if isinstance(res, tuple):
             return self.error(*res)
         return self.send_json(200, {'ok': True, 'receipt': rec['receipt'], 'id': res})
@@ -446,8 +449,13 @@ class Handler(BaseHTTPRequestHandler):
                             "strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 day')").fetchone()[0]
         if recent >= self.server.cfg['daily_cap']:
             return 503, 'Sign-ups are temporarily unavailable. Please try again later.'
+        # receipts are short, so make sure this one is unused
+        while True:
+            receipt = secrets.token_hex(4).upper()
+            if not db.execute('SELECT 1 FROM signups WHERE receipt=?', (receipt,)).fetchone():
+                break
         rec.update(
-            receipt=secrets.token_hex(4).upper(),
+            receipt=receipt,
             created_utc=sc.utcnow(),
             peer_ip=peer, client_ip=ip,
             user_agent=(self.headers.get('User-Agent') or '')[:300],
@@ -857,10 +865,12 @@ class AdminHandler(Handler):
         db = self.server.db
         if lid is None:
             # a resubmitted form (double click, retry) goes to the lesson it made
-            done = db.execute('SELECT lesson_id FROM lesson_tokens WHERE token=?',
+            done = db.execute('SELECT lesson_id FROM lesson_form_tokens WHERE token=?',
                               (vals['token'],)).fetchone()
             if done:
-                return f'{done[0]}'
+                exists = db.execute('SELECT 1 FROM lessons WHERE id=?', (done[0],)).fetchone()
+                # (to the list if it has since been deleted)
+                return f'{done[0]}' if exists else './'
         elif not db.execute('SELECT 1 FROM lessons WHERE id=?', (lid,)).fetchone():
             return self.not_found
         elif vals['rev'] != self.session_rev(lid):
@@ -879,7 +889,7 @@ class AdminHandler(Handler):
         if lid is None:
             lid = db.execute('INSERT INTO lessons (lesson_date, notes, created_utc, updated_utc) '
                              'VALUES (?,?,?,?)', (date, notes, now, now)).lastrowid
-            db.execute('INSERT INTO lesson_tokens (token, lesson_id) VALUES (?,?)',
+            db.execute('INSERT INTO lesson_form_tokens (token, lesson_id) VALUES (?,?)',
                        (vals['token'], lid))
             where = f'{lid}'
         else:
@@ -896,7 +906,6 @@ class AdminHandler(Handler):
         db.execute('BEGIN IMMEDIATE')
         try:
             db.execute('DELETE FROM lesson_students WHERE lesson_id=?', (lid,))
-            db.execute('DELETE FROM lesson_tokens WHERE lesson_id=?', (lid,))
             n = db.execute('DELETE FROM lessons WHERE id=?', (lid,)).rowcount
             db.execute('COMMIT')
         except BaseException:

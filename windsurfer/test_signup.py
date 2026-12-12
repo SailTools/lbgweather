@@ -7,6 +7,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -242,9 +243,49 @@ class SignupTest(unittest.TestCase):
         self.assertEqual(self.admin_get(f'/admin/sessions/{lid}')[0], 404)
         self.assertEqual(self.admin_post(f'/admin/sessions/{lid}/edit', {'date': '2026-12-01',
                                                                          'notes': 'x'})[0], 404)
-        # deleting the lesson freed its token row (no foreign key failure)
-        self.assertEqual(sc.connect(self.cfg['db']).execute(
-            'SELECT COUNT(*) FROM lesson_tokens WHERE lesson_id=?', (lid,)).fetchone()[0], 0)
+        # a late resubmission of the deleted lesson's form doesn't bring it back
+        self.assertEqual(self.admin_post('/admin/sessions/new', new)[:2], (303, './'))
+        self.assertNotIn('Light NW', self.admin_get('/admin/sessions/')[2])
+
+    def test_old_lesson_tokens_migrated(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = sc.connect(os.path.join(d, 'm.db'))
+            sc.init_db(db)
+            db.execute('DROP TABLE lesson_form_tokens')
+            db.execute("INSERT INTO lessons VALUES (1, '2026-12-12', 'n', 'x', 'x')")
+            db.execute('CREATE TABLE lesson_tokens (token TEXT PRIMARY KEY, '
+                       'lesson_id INTEGER NOT NULL REFERENCES lessons(id))')
+            db.execute("INSERT INTO lesson_tokens VALUES ('t1', 1)")
+            sc.init_db(db)
+            self.assertEqual(list(map(tuple, db.execute('SELECT * FROM lesson_form_tokens'))),
+                             [('t1', 1)])
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='lesson_tokens'").fetchone())
+            db.execute('DELETE FROM lessons WHERE id=1')
+            db.close()
+
+    def test_receipt_collision_retried(self):
+        _, first = self.post(self.adult(email='rc1@example.com'))
+        orig = ss.secrets.token_hex
+        seq = iter([bytes.fromhex(first['receipt']).hex(), 'abcdef01'])
+        ss.secrets.token_hex = lambda n=None: next(seq, None) or orig(n)
+        try:
+            st, res = self.post(self.adult(email='rc2@example.com'))
+        finally:
+            ss.secrets.token_hex = orig
+        self.assertEqual((st, res['receipt']), (200, 'ABCDEF01'))
+
+    def test_db_error_gives_500(self):
+        orig = ss.Handler.store
+        ss.Handler.store = lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError('locked'))
+        try:
+            st, res = self.post(self.adult(email='dberr@example.com'))
+        finally:
+            ss.Handler.store = orig
+        self.assertEqual(st, 500)
+        self.assertFalse(res['ok'])
+        # and the connection is usable afterwards (no transaction left open)
+        self.assertEqual(self.post(self.adult(email='dberr2@example.com'))[0], 200)
 
     def test_public_has_no_admin(self):
         c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)

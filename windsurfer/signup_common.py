@@ -88,10 +88,11 @@ CREATE TABLE IF NOT EXISTS lesson_students (
 );
 CREATE INDEX IF NOT EXISTS lesson_students_signup ON lesson_students(signup_id);
 -- the one-time token of the form that created each lesson, so a resubmitted
--- form doesn't record the lesson twice
-CREATE TABLE IF NOT EXISTS lesson_tokens (
+-- form doesn't record the lesson twice; kept (no foreign key) after the
+-- lesson is deleted, so a late resubmission doesn't bring it back
+CREATE TABLE IF NOT EXISTS lesson_form_tokens (
     token TEXT PRIMARY KEY,
-    lesson_id INTEGER NOT NULL REFERENCES lessons(id)
+    lesson_id INTEGER NOT NULL
 );
 """
 SCHEMA_VERSION = 3
@@ -187,6 +188,12 @@ def init_db(db):
         if stray:
             raise RuntimeError(f'signups has unknown required columns {stray}; '
                                'migrate the database by hand')
+        # lesson_tokens (briefly deployed) had a foreign key, so deleting a
+        # lesson had to drop its token
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='lesson_tokens'").fetchone():
+            db.execute('INSERT OR IGNORE INTO lesson_form_tokens SELECT token, lesson_id '
+                       'FROM lesson_tokens')
+            db.execute('DROP TABLE lesson_tokens')
         db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
         db.execute('COMMIT')
     except BaseException:
