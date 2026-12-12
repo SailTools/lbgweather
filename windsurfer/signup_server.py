@@ -418,10 +418,14 @@ class Handler(BaseHTTPRequestHandler):
         # in between doesn't turn a stored sign-up into an error)
         request_sha = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
         db = self.server.db
-        with self.server.db_lock:
-            existing = db.execute('SELECT id, receipt, request_sha256 FROM signups '
-                                  'WHERE submission_uuid=?',
-                                  (str(data.get('submission_uuid', ''))[:64],)).fetchone()
+        try:
+            with self.server.db_lock:
+                existing = db.execute('SELECT id, receipt, request_sha256 FROM signups '
+                                      'WHERE submission_uuid=?',
+                                      (str(data.get('submission_uuid', ''))[:64],)).fetchone()
+        except sqlite3.Error:
+            self.recover_db()
+            return self.error(500, 'Sorry, the sign-up could not be saved. Please try again.')
         if existing:
             if existing['request_sha256'] != request_sha:
                 return self.error(409, 'This form was already submitted with different details. '

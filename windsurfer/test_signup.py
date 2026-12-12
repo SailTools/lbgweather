@@ -294,6 +294,25 @@ class SignupTest(unittest.TestCase):
         # and the connection is usable afterwards (no transaction left open)
         self.assertEqual(self.post(self.adult(email='dberr2@example.com'))[0], 200)
 
+    def test_lookup_error_gives_500(self):
+        real = self.srv.db
+
+        class BadLookup:
+            def __getattr__(s, k):
+                return getattr(real, k)
+
+            def execute(s, sql, *a):
+                if 'submission_uuid=' in sql:
+                    raise sqlite3.OperationalError('disk I/O error')
+                return real.execute(sql, *a)
+        self.srv.db = BadLookup()
+        try:
+            st, res = self.post(self.adult(email='lk@example.com'))
+        finally:
+            self.srv.db = real
+        self.assertEqual((st, res['ok']), (500, False))
+        self.assertEqual(self.post(self.adult(email='lk2@example.com'))[0], 200)
+
     def test_failed_rollback_exits(self):
         # a connection left inside a transaction would fail every later request
         real = self.srv.db
