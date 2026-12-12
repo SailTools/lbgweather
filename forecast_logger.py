@@ -190,10 +190,12 @@ def parse_bom_daily(xml_text):
         for fp in area.iter('forecast-period'):
             local = fp.get('start-time-local') or ''
             try:
-                day = datetime.fromisoformat(local).date()
+                start = datetime.fromisoformat(local)
             except ValueError:
                 continue
-            d = days.setdefault(day, {})
+            d = days.setdefault(start.date(), {})
+            if aac == BOM_PRECIS_AAC:
+                d['period'], d['start'] = fp.get('index'), start
             for el in fp:
                 kind, text = el.get('type'), (el.text or '').strip()
                 if aac == BOM_TEXT_AAC and kind == 'forecast':
@@ -232,21 +234,37 @@ def parse_bom_daily(xml_text):
             'rain': {'chance': d.get('rain_chance')},
         })
     issue = root.findtext('amoc/issue-time-utc')
-    # a restructured file must not replace the last good one with blanks
-    # days with both the text and a max (the evening issue's first period,
-    # the rest of today, has no max)
-    complete = sum(1 for i, d in enumerate(data)
-                   if d['extended_text'] and (d['temp_max'] is not None or i == 0))
-    if complete < BOM_MIN_DAYS:
-        raise ValueError('forecast text and temperatures for only %d days' % complete)
     try:
         issued = datetime.strptime(issue or '', '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
     except ValueError:
         raise ValueError('bad issue time %r' % issue)
+    # a restructured file must not replace the last good one with blanks:
+    # count days with both the text and a max
+    complete = sum(1 for day in sorted(days)
+                   if days[day].get('extended_text')
+                   and (days[day].get('temp_max') is not None
+                        or rest_of_today(days[day], issued)))
+    if complete < BOM_MIN_DAYS:
+        raise ValueError('forecast text and temperatures for only %d days' % complete)
+    first = [d for d in days.values() if d.get('period') == '0']
+    if not first:
+        raise ValueError('no period 0 (today)')
+    if first[0].get('temp_max') is None and not rest_of_today(first[0], issued):
+        raise ValueError('no max for today in a morning issue')
     age = (datetime.now(timezone.utc) - issued).total_seconds()
     if age > BOM_MAX_AGE_S or age < -CLOCK_SKEW_S:
         raise ValueError('issued %s, %.1f days ago' % (issue, age / 86400))
     return {'issue_time': issue, 'source': BOM_FTP_URL, 'data': data}
+
+
+def rest_of_today(d, issued):
+    """Is this BOM's period 0 of an afternoon or evening issue, the rest of
+    today, which has no max? (The morning issue's period 0 starts at 4am and
+    does have one.)"""
+    start = d.get('start')
+    return (d.get('period') == '0' and start is not None and start.tzinfo is not None
+            and (start.hour >= 12 or issued.astimezone(CANBERRA_TZ).hour >= 12)
+            and start.date() == issued.astimezone(CANBERRA_TZ).date())
 
 
 def keep_today_temps(daily, old):
