@@ -87,6 +87,12 @@ CREATE TABLE IF NOT EXISTS lesson_students (
     PRIMARY KEY (lesson_id, signup_id)
 );
 CREATE INDEX IF NOT EXISTS lesson_students_signup ON lesson_students(signup_id);
+-- the one-time token of the form that created each lesson, so a resubmitted
+-- form doesn't record the lesson twice
+CREATE TABLE IF NOT EXISTS lesson_tokens (
+    token TEXT PRIMARY KEY,
+    lesson_id INTEGER NOT NULL REFERENCES lessons(id)
+);
 """
 SCHEMA_VERSION = 3
 

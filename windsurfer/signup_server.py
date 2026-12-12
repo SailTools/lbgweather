@@ -420,37 +420,49 @@ class Handler(BaseHTTPRequestHandler):
         except ValidationError as e:
             return self.error(400, e.message, e.field)
 
+        # one transaction, so an admin deleting the sign-up this duplicates
+        # can't leave duplicate_of pointing at nothing
         with self.server.db_lock:
-            if db.execute('SELECT 1 FROM signups WHERE submission_uuid=?',
-                          (rec['submission_uuid'],)).fetchone():
-                return self.error(409, 'This form was already submitted. '
-                                  'Please reload the page to submit again.')
-            if not self.server.limiter.allow(ip):
-                return self.error(429, 'Too many sign-ups from your network. '
-                                  'Please try again later.')
-            recent = db.execute("SELECT COUNT(*) FROM signups WHERE created_utc > "
-                                "strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 day')").fetchone()[0]
-            if recent >= self.server.cfg['daily_cap']:
-                return self.error(503, 'Sign-ups are temporarily unavailable. '
-                                  'Please try again later.')
-            rec.update(
-                receipt=secrets.token_hex(4).upper(),
-                created_utc=sc.utcnow(),
-                peer_ip=peer, client_ip=ip,
-                user_agent=(self.headers.get('User-Agent') or '')[:300],
-            )
-            rec['record_sha256'] = sc.record_hash(rec)
-            dup = db.execute(
-                "SELECT id FROM signups WHERE lower(email)=lower(?) AND created_utc > "
-                "strftime('%Y-%m-%dT%H:%M:%SZ','now',?) ORDER BY id LIMIT 1",
-                (rec['email'], f'-{DUPLICATE_DAYS} days')).fetchone()
-            rec['duplicate_of'] = dup['id'] if dup else None
-            rec['request_sha256'] = request_sha
-            cols = list(rec)
-            cur = db.execute(f"INSERT INTO signups ({','.join(cols)}) VALUES "
-                             f"({','.join('?' * len(cols))})", [rec[c] for c in cols])
-            sid = cur.lastrowid
-        return self.send_json(200, {'ok': True, 'receipt': rec['receipt'], 'id': sid})
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                res = self.store(db, rec, request_sha, peer, ip)
+                db.execute('COMMIT')
+            except BaseException:
+                db.execute('ROLLBACK')
+                raise
+        if isinstance(res, tuple):
+            return self.error(*res)
+        return self.send_json(200, {'ok': True, 'receipt': rec['receipt'], 'id': res})
+
+    def store(self, db, rec, request_sha, peer, ip):
+        """Insert a validated sign-up, in the caller's transaction. Returns the
+        new id, or (status, message) if it can't be stored."""
+        if db.execute('SELECT 1 FROM signups WHERE submission_uuid=?',
+                      (rec['submission_uuid'],)).fetchone():
+            return 409, 'This form was already submitted. Please reload the page to submit again.'
+        if not self.server.limiter.allow(ip):
+            return 429, 'Too many sign-ups from your network. Please try again later.'
+        recent = db.execute("SELECT COUNT(*) FROM signups WHERE created_utc > "
+                            "strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 day')").fetchone()[0]
+        if recent >= self.server.cfg['daily_cap']:
+            return 503, 'Sign-ups are temporarily unavailable. Please try again later.'
+        rec.update(
+            receipt=secrets.token_hex(4).upper(),
+            created_utc=sc.utcnow(),
+            peer_ip=peer, client_ip=ip,
+            user_agent=(self.headers.get('User-Agent') or '')[:300],
+        )
+        rec['record_sha256'] = sc.record_hash(rec)
+        dup = db.execute(
+            "SELECT id FROM signups WHERE lower(email)=lower(?) AND created_utc > "
+            "strftime('%Y-%m-%dT%H:%M:%SZ','now',?) ORDER BY id LIMIT 1",
+            (rec['email'], f'-{DUPLICATE_DAYS} days')).fetchone()
+        rec['duplicate_of'] = dup['id'] if dup else None
+        rec['request_sha256'] = request_sha
+        cols = list(rec)
+        cur = db.execute(f"INSERT INTO signups ({','.join(cols)}) VALUES "
+                         f"({','.join('?' * len(cols))})", [rec[c] for c in cols])
+        return cur.lastrowid
 
 
 ADMIN_CSS = """
@@ -559,7 +571,8 @@ class AdminHandler(Handler):
                     pre = [int(x) for x in qs.get('student', []) if x.isdigit() and len(x) < 10]
                     return self.send_page(200, self.session_form(None, {
                         'date': datetime.datetime.now(sc.CANBERRA_TZ).date().isoformat(),
-                        'notes': '', 'students': {i: '' for i in pre}}))
+                        'notes': '', 'students': {i: '' for i in pre},
+                        'token': secrets.token_hex(16)}))
                 m = re.fullmatch(r'/admin/sessions/(\d{1,9})(/edit|/delete)?', path)
                 if m:
                     body = self.session_view(int(m.group(1)), m.group(2))
@@ -732,6 +745,14 @@ class AdminHandler(Handler):
             f'<button class="danger">Delete</button> <a href="../{sid}">Cancel</a></form>',
         ]), '../')
 
+    def session_rev(self, lid):
+        """Hash of a lesson's current contents, to spot an edit made since a
+        form was loaded."""
+        les = self.server.db.execute('SELECT lesson_date, notes FROM lessons WHERE id=?',
+                                     (lid,)).fetchone()
+        state = [les['lesson_date'], les['notes'], sorted(self.session_students(lid).items())]
+        return hashlib.sha256(json.dumps(state).encode()).hexdigest()[:32]
+
     def session_students(self, lid):
         return {r['signup_id']: r['notes'] for r in self.server.db.execute(
             'SELECT signup_id, notes FROM lesson_students WHERE lesson_id=?', (lid,))}
@@ -743,7 +764,8 @@ class AdminHandler(Handler):
             return None
         if action == '/edit':
             return self.session_form(lid, {'date': les['lesson_date'], 'notes': les['notes'],
-                                           'students': self.session_students(lid)})
+                                           'students': self.session_students(lid),
+                                           'rev': self.session_rev(lid)})
         if action == '/delete':
             return self.page('Delete lesson', ''.join([
                 f'<h1>Delete the lesson on {html.escape(nice_date(les["lesson_date"]))}?</h1>',
@@ -766,7 +788,7 @@ class AdminHandler(Handler):
                if les['updated_utc'] != les['created_utc'] else '') + '</p>',
         ]), '../')
 
-    def session_form(self, lid, vals, error=None):
+    def session_form(self, lid, vals, error=None, conflict=False):
         """New or edit form. vals: date, notes, students {signup id: notes}."""
         e = html.escape
         picked = vals['students']
@@ -785,7 +807,11 @@ class AdminHandler(Handler):
         return self.page(title, ''.join([
             f'<h1>{title}</h1>',
             f'<p class="err">{e(error)}</p>' if error else '',
+            f'<p><a href="../{lid}" target="_blank">Open the saved version in a new tab</a></p>'
+            if conflict else '',
             '<form method="post">',
+            ''.join(f'<input type="hidden" name="{k}" value="{e(vals[k])}">'
+                    for k in ('token', 'rev') if vals.get(k)),
             f'<p><label>Date <input type="date" name="date" value="{e(vals["date"])}" required></label></p>',
             '<p><label>Lesson notes (conditions, what was covered, ...)<br>'
             f'<textarea name="notes" rows="6">{e(vals["notes"])}</textarea></label></p>',
@@ -803,18 +829,14 @@ class AdminHandler(Handler):
         noted = {int(k[5:]) for k, v in form.items()
                  if re.fullmatch(r'note_\d{1,9}', k) and v[0].strip()}
         vals = {'date': get('date'), 'notes': get('notes'),
-                'students': {i: get(f'note_{i}') for i in ticked | noted}}
-        if lid is not None and not db.execute('SELECT 1 FROM lessons WHERE id=?', (lid,)).fetchone():
-            return self.not_found()
+                'students': {i: get(f'note_{i}') for i in ticked | noted},
+                'token': get('token'), 'rev': get('rev')}
+        if lid is None and not re.fullmatch(r'[0-9a-f]{32}', vals['token']):
+            return self.send_page(400, self.page('Bad request', '<p>Bad request</p>', '../'))
         try:
             date = clean_date(vals['date'])
             notes = clean_notes(vals['notes'], 'Lesson notes')
             students = {i: clean_notes(v, 'Student notes') for i, v in vals['students'].items()}
-            known = {r['id'] for r in db.execute(
-                f'SELECT id FROM signups WHERE id IN ({",".join("?" * len(students))})',
-                list(students))}
-            if set(students) - known:
-                raise ValidationError(None, 'A student was deleted while you were editing')
             if not students and not notes:
                 raise ValidationError(None, 'Tick at least one student or add some notes')
         except ValidationError as ex:
@@ -822,28 +844,59 @@ class AdminHandler(Handler):
         now = sc.utcnow()
         db.execute('BEGIN IMMEDIATE')
         try:
-            if lid is None:
-                lid = db.execute('INSERT INTO lessons (lesson_date, notes, created_utc, updated_utc) '
-                                 'VALUES (?,?,?,?)', (date, notes, now, now)).lastrowid
-                where = f'{lid}'
-            else:
-                db.execute('UPDATE lessons SET lesson_date=?, notes=?, updated_utc=? WHERE id=?',
-                           (date, notes, now, lid))
-                db.execute('DELETE FROM lesson_students WHERE lesson_id=?', (lid,))
-                where = f'../{lid}'
-            db.executemany('INSERT INTO lesson_students (lesson_id, signup_id, notes) VALUES (?,?,?)',
-                           [(lid, i, v) for i, v in students.items()])
+            res = self.store_session(lid, vals, date, notes, students, now)
             db.execute('COMMIT')
         except BaseException:
             db.execute('ROLLBACK')
             raise
-        return self.redirect(where)
+        return res() if callable(res) else self.redirect(res)
+
+    def store_session(self, lid, vals, date, notes, students, now):
+        """Write a lesson in the caller's transaction. Returns the redirect
+        location, or a function that sends the response if it can't be saved."""
+        db = self.server.db
+        if lid is None:
+            # a resubmitted form (double click, retry) goes to the lesson it made
+            done = db.execute('SELECT lesson_id FROM lesson_tokens WHERE token=?',
+                              (vals['token'],)).fetchone()
+            if done:
+                return f'{done[0]}'
+        elif not db.execute('SELECT 1 FROM lessons WHERE id=?', (lid,)).fetchone():
+            return self.not_found
+        elif vals['rev'] != self.session_rev(lid):
+            # saved from another tab or by someone else since this form was
+            # loaded: keep what was typed, and a second Save overwrites knowingly
+            vals['rev'] = self.session_rev(lid)
+            return lambda: self.send_page(409, self.session_form(
+                lid, vals, 'This lesson was changed after you opened it. Your version is '
+                'below; Save again to replace the saved one with it.', conflict=True))
+        known = {r['id'] for r in db.execute(
+            f'SELECT id FROM signups WHERE id IN ({",".join("?" * len(students))})',
+            list(students))}
+        if set(students) - known:
+            return lambda: self.send_page(400, self.session_form(
+                lid, vals, 'A student was deleted while you were editing'))
+        if lid is None:
+            lid = db.execute('INSERT INTO lessons (lesson_date, notes, created_utc, updated_utc) '
+                             'VALUES (?,?,?,?)', (date, notes, now, now)).lastrowid
+            db.execute('INSERT INTO lesson_tokens (token, lesson_id) VALUES (?,?)',
+                       (vals['token'], lid))
+            where = f'{lid}'
+        else:
+            db.execute('UPDATE lessons SET lesson_date=?, notes=?, updated_utc=? WHERE id=?',
+                       (date, notes, now, lid))
+            db.execute('DELETE FROM lesson_students WHERE lesson_id=?', (lid,))
+            where = f'../{lid}'
+        db.executemany('INSERT INTO lesson_students (lesson_id, signup_id, notes) VALUES (?,?,?)',
+                       [(lid, i, v) for i, v in students.items()])
+        return where
 
     def delete_session(self, lid):
         db = self.server.db
         db.execute('BEGIN IMMEDIATE')
         try:
             db.execute('DELETE FROM lesson_students WHERE lesson_id=?', (lid,))
+            db.execute('DELETE FROM lesson_tokens WHERE lesson_id=?', (lid,))
             n = db.execute('DELETE FROM lessons WHERE id=?', (lid,)).rowcount
             db.execute('COMMIT')
         except BaseException:
