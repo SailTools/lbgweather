@@ -5,14 +5,16 @@ GET  /api/waiver  current waiver version, text and hash
 GET  /api/health  "ok"
 POST /api/signup  JSON sign-up with typed signature
 
-With --admin-socket, a read-only admin view is served on a second socket
-(Apache puts it behind a password): GET /admin/, /admin/ID, /admin/signups.csv
+With --admin-socket, an admin view is served on a second socket (Apache puts
+it behind a password): sign-ups (/admin/, /admin/ID, /admin/signups.csv),
+lesson notes per student (/admin/sessions/...) and deleting sign-ups
 
 Emails are only queued in the database; signup_admin.py sends them.
 """
 
 import argparse
 import collections
+import datetime
 import grp
 import hashlib
 import html
@@ -29,6 +31,7 @@ import sys
 import threading
 import time
 import unicodedata
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -457,15 +460,48 @@ th,td{border:1px solid #ccc;padding:4px 6px;text-align:left;vertical-align:top}
 th{background:#eef3f8;position:sticky;top:0}
 tr:nth-child(even){background:#fafafa}
 td.n{text-align:right;white-space:nowrap}
-td.t{max-width:22em;white-space:pre-wrap}
+td.t,.notes{max-width:40em;white-space:pre-wrap}
 pre{white-space:pre-wrap;max-width:60em}
 .minor{color:#b00;font-weight:bold}
+.err{color:#b00;font-weight:bold}
+nav{margin-bottom:1em}
+nav a{margin-right:1.2em}
+textarea{font:inherit;width:100%;box-sizing:border-box}
+form.inline{display:inline}
+button.danger{color:#fff;background:#b00;border:0;padding:6px 12px}
 """
+ADMIN_MAX_BODY = 256 * 1024
+NOTES_MAX = 20000
+
+
+def clean_notes(v, label):
+    """Free text, newlines allowed."""
+    v = unicodedata.normalize('NFC', v).replace('\r\n', '\n').replace('\r', '\n').strip()
+    if any(unicodedata.category(c) == 'Cc' and c not in '\n\t' for c in v):
+        raise ValidationError(None, f'{label} contains invalid characters')
+    if len(v) > NOTES_MAX:
+        raise ValidationError(None, f'{label} is too long (max {NOTES_MAX} characters)')
+    return v
+
+
+def clean_date(v):
+    try:
+        d = datetime.date.fromisoformat(v.strip())
+    except ValueError:
+        raise ValidationError(None, 'Please enter a valid date') from None
+    if not 2020 <= d.year <= 2100:
+        raise ValidationError(None, 'Please enter a valid date')
+    return d.isoformat()
+
+
+def nice_date(iso):
+    return datetime.date.fromisoformat(iso).strftime('%a %-d %b %Y')
 
 
 class AdminHandler(Handler):
-    """Read-only admin view. Only reachable via the admin socket, which Apache
-    puts behind a password; the public socket never routes here."""
+    """Admin view: sign-ups, lesson notes, deletion. Only reachable via the
+    admin socket, which Apache puts behind a password; the public socket never
+    routes here."""
 
     def send_page(self, status, body, ctype='text/html; charset=utf-8', extra=()):
         data = body.encode('utf-8')
@@ -482,14 +518,31 @@ class AdminHandler(Handler):
         self.close_connection = True
         self.log_result(status)
 
-    def page(self, title, content):
+    def redirect(self, location):
+        # relative, so it works behind Apache's /windsurfing/ prefix
+        self.send_response(303)
+        self.send_header('Location', location)
+        self.send_header('Content-Length', '0')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.close_connection = True
+        self.log_result(303)
+
+    def page(self, title, content, root=''):
+        nav = (f'<nav><a href="{root}./">Sign-ups</a><a href="{root}sessions/">Lesson notes</a>'
+               f'<a href="{root}sessions/new">New lesson</a></nav>')
         return (f'<!DOCTYPE html><html><head><meta charset="utf-8">'
                 f'<meta name="viewport" content="width=device-width,initial-scale=1">'
                 f'<title>{html.escape(title)}</title><style>{ADMIN_CSS}</style></head>'
-                f'<body>{content}</body></html>')
+                f'<body>{nav}{content}</body></html>')
+
+    def not_found(self):
+        self.send_page(404, self.page('Not found', '<p>Not found.</p>', '/windsurfing/admin/'))
 
     def do_GET(self):
-        path = self.path.split('?')[0]
+        path, _, query = self.path.partition('?')
+        qs = urllib.parse.parse_qs(query)
         try:
             with self.server.db_lock:
                 if path == '/admin/':
@@ -500,27 +553,91 @@ class AdminHandler(Handler):
                                           'text/csv; charset=utf-8',
                                           [('Content-Disposition',
                                             f'attachment; filename="signups-{stamp}.csv"')])
-                m = re.fullmatch(r'/admin/(\d{1,9})', path)
+                if path == '/admin/sessions/':
+                    return self.send_page(200, self.sessions_page(qs.get('q', [''])[0]))
+                if path == '/admin/sessions/new':
+                    pre = [int(x) for x in qs.get('student', []) if x.isdigit() and len(x) < 10]
+                    return self.send_page(200, self.session_form(None, {
+                        'date': datetime.datetime.now(sc.CANBERRA_TZ).date().isoformat(),
+                        'notes': '', 'students': {i: '' for i in pre}}))
+                m = re.fullmatch(r'/admin/sessions/(\d{1,9})(/edit|/delete)?', path)
                 if m:
-                    body = self.detail_page(int(m.group(1)))
+                    body = self.session_view(int(m.group(1)), m.group(2))
+                    if body:
+                        return self.send_page(200, body)
+                m = re.fullmatch(r'/admin/(\d{1,9})(/delete)?', path)
+                if m:
+                    sid = int(m.group(1))
+                    body = self.delete_confirm(sid) if m.group(2) else self.detail_page(sid)
                     if body:
                         return self.send_page(200, body)
         except sqlite3.Error:
-            return self.send_page(500, self.page('Error', '<p>Database error</p>'))
-        self.send_page(404, self.page('Not found', '<p>Not found. <a href="/windsurfing/admin/">Sign-ups</a></p>'))
+            return self.send_page(500, self.page('Error', '<p>Database error</p>', '/windsurfing/admin/'))
+        self.not_found()
+
+    def read_form(self):
+        """The url-encoded POST body as {name: [values]}, or an error status."""
+        if self.headers.get('Transfer-Encoding'):
+            return 411
+        lengths = self.headers.get_all('Content-Length') or []
+        if len(lengths) != 1 or not lengths[0].isdigit() or len(lengths[0]) > 9:
+            return 411
+        length = int(lengths[0])
+        if length > ADMIN_MAX_BODY:
+            return 413
+        ctype = (self.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+        if ctype != 'application/x-www-form-urlencoded':
+            return 415
+        body = self.read_body(length)
+        if body is None:
+            return 408
+        try:
+            return urllib.parse.parse_qs(body.decode('utf-8'), keep_blank_values=True,
+                                         max_num_fields=2000)
+        except (UnicodeDecodeError, ValueError):
+            return 400
 
     def do_POST(self):
-        self.send_page(405, self.page('Not allowed', '<p>Read only</p>'))
+        path = self.path.split('?')[0]
+        # the password is cached by the browser, so another site's form could
+        # post here: only accept our own pages
+        if self.headers.get('Origin') not in self.server.cfg['origins']:
+            return self.send_page(403, self.page('Forbidden', '<p>Forbidden</p>', '/windsurfing/admin/'))
+        form = self.read_form()
+        if isinstance(form, int):
+            return self.send_page(form, self.page('Bad request', '<p>Bad request</p>',
+                                                  '/windsurfing/admin/'))
+        try:
+            with self.server.db_lock:
+                if path == '/admin/sessions/new':
+                    return self.save_session(None, form)
+                m = re.fullmatch(r'/admin/sessions/(\d{1,9})/(edit|delete)', path)
+                if m:
+                    lid = int(m.group(1))
+                    if m.group(2) == 'edit':
+                        return self.save_session(lid, form)
+                    if self.delete_session(lid):
+                        return self.redirect('../')
+                m = re.fullmatch(r'/admin/(\d{1,9})/delete', path)
+                if m and form.get('confirm', [''])[0] == m.group(1):
+                    if sc.delete_signup(self.server.db, int(m.group(1))):
+                        return self.redirect('../')
+        except sqlite3.Error:
+            return self.send_page(500, self.page('Error', '<p>Database error</p>', '/windsurfing/admin/'))
+        self.not_found()
 
     def list_page(self):
         db = self.server.db
         rows = db.execute('SELECT * FROM signups ORDER BY id DESC').fetchall()
         status = sc.latest_status(db)
+        lessons = {r['signup_id']: r for r in db.execute(
+            'SELECT signup_id, COUNT(*) n, MAX(lesson_date) last FROM lesson_students '
+            'JOIN lessons ON lessons.id=lesson_id GROUP BY signup_id')}
         e = lambda v: html.escape(str(v))
         extra = sc.EXTRA_FIELDS
         head = ['#', 'Submitted', 'Name', 'Age', 'Kg', 'Cm', 'Phone', 'Email',
                 'Sailing', 'Windsurfing'] + [label for _, label in extra] + \
-               ['Emergency contact', 'Guardian', 'Status', 'Emails']
+               ['Emergency contact', 'Guardian', 'Lessons', 'Status', 'Emails']
         out = [f'<h1>Windsurfing sign-ups ({len(rows)})</h1>',
                '<p><a href="signups.csv">Download CSV</a></p><table><tr>',
                ''.join(f'<th>{e(h)}</th>' for h in head), '</tr>']
@@ -531,10 +648,11 @@ class AdminHandler(Handler):
             mail = ('sent' if r['confirm_sent_utc'] and r['notify_sent_utc']
                     else f'pending ({r["mail_attempts"]} tries)')
             dup = f'<br>dup of #{r["duplicate_of"]}' if r['duplicate_of'] else ''
+            ls = lessons.get(r['id'])
             cells = [
                 f'<td class="n"><a href="{r["id"]}">{r["id"]}</a></td>',
                 f'<td class="n">{e(sc.local_time(r["created_utc"])[4:20])}</td>',
-                f'<td>{e(r["name"])}{dup}</td>',
+                f'<td><a href="{r["id"]}">{e(r["name"])}</a>{dup}</td>',
                 f'<td class="n">{r["age"]}</td>',
                 f'<td class="n">{r["weight_kg"]:g}</td>',
                 f'<td class="n">{r["height_cm"]:g}</td>',
@@ -547,12 +665,31 @@ class AdminHandler(Handler):
                  + (f' ({e(r["emergency_relationship"])})' if r['emergency_relationship'] else '')
                  + f'<br>{e(r["emergency_phone"])}</td>' if r['emergency_name'] else '<td></td>'),
                 f'<td>{guardian}</td>',
+                (f'<td class="n">{ls["n"]}, last {e(nice_date(ls["last"]))}</td>' if ls
+                 else '<td></td>'),
                 f'<td>{e(status.get(r["id"], "new"))}</td>',
                 f'<td>{e(mail)}</td>',
             ]
             out.append('<tr>' + ''.join(cells) + '</tr>')
         out.append('</table>')
         return self.page('Windsurfing sign-ups', ''.join(out))
+
+    def student_lessons(self, sid, link):
+        """HTML list of a student's lessons, newest first."""
+        rows = self.server.db.execute(
+            'SELECT l.id, l.lesson_date, l.notes, ls.notes AS student_notes FROM lessons l '
+            'JOIN lesson_students ls ON ls.lesson_id=l.id WHERE ls.signup_id=? '
+            'ORDER BY l.lesson_date DESC, l.id DESC', (sid,)).fetchall()
+        if not rows:
+            return '<p>No lessons recorded.</p>'
+        out = ['<table><tr><th>Date</th><th>Notes for this student</th><th>Lesson notes</th></tr>']
+        for r in rows:
+            out.append(f'<tr><td class="n"><a href="{link}{r["id"]}">'
+                       f'{html.escape(nice_date(r["lesson_date"]))}</a></td>'
+                       f'<td class="t">{html.escape(r["student_notes"])}</td>'
+                       f'<td class="t">{html.escape(r["notes"])}</td></tr>')
+        out.append('</table>')
+        return ''.join(out)
 
     def detail_page(self, sid):
         db = self.server.db
@@ -567,13 +704,182 @@ class AdminHandler(Handler):
                          for ev in db.execute('SELECT * FROM events WHERE signup_id=? '
                                               'ORDER BY id', (sid,)))
         return self.page(f'Sign-up #{sid}', ''.join([
-            '<p><a href="./">&larr; All sign-ups</a></p>',
             f'<h1>Sign-up #{sid}: {html.escape(r["name"])}</h1>',
+            '<h2>Lessons</h2>',
+            f'<p><a href="sessions/new?student={sid}">Record a lesson with {html.escape(r["name"])}</a></p>',
+            self.student_lessons(sid, 'sessions/'),
+            '<h2>Signed record</h2>',
             f'<p>Consistency check: <b>{"OK" if ok else "FAILED - record changed after signing"}</b>'
             f'<br>User agent: {html.escape(r["user_agent"])}</p>',
             f'<ul>{events}</ul>' if events else '',
             f'<pre>{html.escape(sc.signed_record_text(r, text))}</pre>',
+            f'<p><a href="{sid}/delete">Delete this sign-up</a></p>',
         ]))
+
+    def delete_confirm(self, sid):
+        r = self.server.db.execute('SELECT name, email FROM signups WHERE id=?', (sid,)).fetchone()
+        if not r:
+            return None
+        n = self.server.db.execute('SELECT COUNT(*) FROM lesson_students WHERE signup_id=?',
+                                   (sid,)).fetchone()[0]
+        return self.page(f'Delete sign-up #{sid}', ''.join([
+            f'<h1>Delete sign-up #{sid}?</h1>',
+            f'<p>{html.escape(r["name"])} &lt;{html.escape(r["email"])}&gt;</p>',
+            '<p>This permanently deletes the signed waiver record'
+            + (f' and this student\'s notes from {n} lesson(s)' if n else '')
+            + '. The daily backups keep a copy for 30 days.</p>',
+            f'<form method="post"><input type="hidden" name="confirm" value="{sid}">'
+            f'<button class="danger">Delete</button> <a href="../{sid}">Cancel</a></form>',
+        ]), '../')
+
+    def session_students(self, lid):
+        return {r['signup_id']: r['notes'] for r in self.server.db.execute(
+            'SELECT signup_id, notes FROM lesson_students WHERE lesson_id=?', (lid,))}
+
+    def session_view(self, lid, action):
+        db = self.server.db
+        les = db.execute('SELECT * FROM lessons WHERE id=?', (lid,)).fetchone()
+        if not les:
+            return None
+        if action == '/edit':
+            return self.session_form(lid, {'date': les['lesson_date'], 'notes': les['notes'],
+                                           'students': self.session_students(lid)})
+        if action == '/delete':
+            return self.page('Delete lesson', ''.join([
+                f'<h1>Delete the lesson on {html.escape(nice_date(les["lesson_date"]))}?</h1>',
+                '<p>This deletes its notes, including the notes for each student.</p>',
+                '<form method="post"><button class="danger">Delete</button> '
+                f'<a href="../{lid}">Cancel</a></form>']), '../../')
+        rows = db.execute('SELECT s.id, s.name, ls.notes FROM lesson_students ls '
+                          'JOIN signups s ON s.id=ls.signup_id WHERE ls.lesson_id=? '
+                          'ORDER BY s.name', (lid,)).fetchall()
+        students = ''.join(f'<tr><td><a href="../{r["id"]}">{html.escape(r["name"])}</a></td>'
+                           f'<td class="t">{html.escape(r["notes"])}</td></tr>' for r in rows)
+        return self.page('Lesson', ''.join([
+            f'<h1>Lesson on {html.escape(nice_date(les["lesson_date"]))}</h1>',
+            f'<p><a href="{lid}/edit">Edit</a> &nbsp; <a href="{lid}/delete">Delete</a></p>',
+            f'<div class="notes">{html.escape(les["notes"])}</div>' if les['notes'] else '',
+            ('<h2>Students</h2><table><tr><th>Student</th><th>Notes</th></tr>'
+             f'{students}</table>') if rows else '<p>No students recorded.</p>',
+            f'<p style="color:#777">Recorded {html.escape(sc.local_time(les["created_utc"]))}'
+            + (f', last edited {html.escape(sc.local_time(les["updated_utc"]))}'
+               if les['updated_utc'] != les['created_utc'] else '') + '</p>',
+        ]), '../')
+
+    def session_form(self, lid, vals, error=None):
+        """New or edit form. vals: date, notes, students {signup id: notes}."""
+        e = html.escape
+        picked = vals['students']
+        signups = self.server.db.execute(
+            'SELECT id, name, age, is_minor FROM signups ORDER BY id DESC').fetchall()
+        # the students already in the lesson first
+        signups.sort(key=lambda r: r['id'] not in picked)
+        rows = ''.join(
+            f'<tr><td><input type="checkbox" name="s" value="{r["id"]}" id="s{r["id"]}"'
+            f'{" checked" if r["id"] in picked else ""}></td>'
+            f'<td><label for="s{r["id"]}">{e(r["name"])}</label> ({r["age"]}'
+            f'{", minor" if r["is_minor"] else ""})</td>'
+            f'<td><textarea name="note_{r["id"]}" rows="2">{e(picked.get(r["id"], ""))}</textarea></td></tr>'
+            for r in signups)
+        title = 'New lesson' if lid is None else 'Edit lesson'
+        return self.page(title, ''.join([
+            f'<h1>{title}</h1>',
+            f'<p class="err">{e(error)}</p>' if error else '',
+            '<form method="post">',
+            f'<p><label>Date <input type="date" name="date" value="{e(vals["date"])}" required></label></p>',
+            '<p><label>Lesson notes (conditions, what was covered, ...)<br>'
+            f'<textarea name="notes" rows="6">{e(vals["notes"])}</textarea></label></p>',
+            '<h2>Students</h2><p>Tick who came; a student with notes is included even if not ticked.</p>',
+            '<table style="width:100%"><tr><th></th><th>Student</th><th style="width:60%">'
+            f'Notes for this student</th></tr>{rows}</table>',
+            '<p><button>Save</button>'
+            + (f' <a href="../{lid}">Cancel</a>' if lid is not None else '') + '</p></form>',
+        ]), '../' if lid is None else '../../')
+
+    def save_session(self, lid, form):
+        db = self.server.db
+        get = lambda k: form.get(k, [''])[0]
+        ticked = {int(x) for x in form.get('s', []) if x.isdigit() and len(x) < 10}
+        noted = {int(k[5:]) for k, v in form.items()
+                 if re.fullmatch(r'note_\d{1,9}', k) and v[0].strip()}
+        vals = {'date': get('date'), 'notes': get('notes'),
+                'students': {i: get(f'note_{i}') for i in ticked | noted}}
+        if lid is not None and not db.execute('SELECT 1 FROM lessons WHERE id=?', (lid,)).fetchone():
+            return self.not_found()
+        try:
+            date = clean_date(vals['date'])
+            notes = clean_notes(vals['notes'], 'Lesson notes')
+            students = {i: clean_notes(v, 'Student notes') for i, v in vals['students'].items()}
+            known = {r['id'] for r in db.execute(
+                f'SELECT id FROM signups WHERE id IN ({",".join("?" * len(students))})',
+                list(students))}
+            if set(students) - known:
+                raise ValidationError(None, 'A student was deleted while you were editing')
+            if not students and not notes:
+                raise ValidationError(None, 'Tick at least one student or add some notes')
+        except ValidationError as ex:
+            return self.send_page(400, self.session_form(lid, vals, ex.message))
+        now = sc.utcnow()
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            if lid is None:
+                lid = db.execute('INSERT INTO lessons (lesson_date, notes, created_utc, updated_utc) '
+                                 'VALUES (?,?,?,?)', (date, notes, now, now)).lastrowid
+                where = f'{lid}'
+            else:
+                db.execute('UPDATE lessons SET lesson_date=?, notes=?, updated_utc=? WHERE id=?',
+                           (date, notes, now, lid))
+                db.execute('DELETE FROM lesson_students WHERE lesson_id=?', (lid,))
+                where = f'../{lid}'
+            db.executemany('INSERT INTO lesson_students (lesson_id, signup_id, notes) VALUES (?,?,?)',
+                           [(lid, i, v) for i, v in students.items()])
+            db.execute('COMMIT')
+        except BaseException:
+            db.execute('ROLLBACK')
+            raise
+        return self.redirect(where)
+
+    def delete_session(self, lid):
+        db = self.server.db
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            db.execute('DELETE FROM lesson_students WHERE lesson_id=?', (lid,))
+            n = db.execute('DELETE FROM lessons WHERE id=?', (lid,)).rowcount
+            db.execute('COMMIT')
+        except BaseException:
+            db.execute('ROLLBACK')
+            raise
+        return n
+
+    def sessions_page(self, q):
+        db = self.server.db
+        q = q.strip()[:200]
+        where, args = '', []
+        if q:
+            like = '%' + re.sub(r'([\\%_])', r'\\\1', q) + '%'
+            where = ("WHERE l.notes LIKE ? ESCAPE '\\' OR l.id IN (SELECT lesson_id FROM "
+                     "lesson_students ls JOIN signups s ON s.id=ls.signup_id WHERE "
+                     "ls.notes LIKE ? ESCAPE '\\' OR s.name LIKE ? ESCAPE '\\')")
+            args = [like] * 3
+        lessons = db.execute(f'SELECT * FROM lessons l {where} '
+                             'ORDER BY lesson_date DESC, id DESC', args).fetchall()
+        names = {}
+        for r in db.execute('SELECT ls.lesson_id, s.id, s.name FROM lesson_students ls '
+                            'JOIN signups s ON s.id=ls.signup_id ORDER BY s.name'):
+            names.setdefault(r['lesson_id'], []).append(
+                f'<a href="../{r["id"]}">{html.escape(r["name"])}</a>')
+        rows = ''.join(f'<tr><td class="n"><a href="{r["id"]}">{html.escape(nice_date(r["lesson_date"]))}'
+                       f'</a></td><td>{", ".join(names.get(r["id"], []))}</td>'
+                       f'<td class="t">{html.escape(r["notes"])}</td></tr>' for r in lessons)
+        return self.page('Lesson notes', ''.join([
+            '<h1>Lesson notes</h1>',
+            '<form method="get"><input type="search" name="q" placeholder="Search notes and names" '
+            f'value="{html.escape(q)}"> <button>Search</button>'
+            + (' <a href="./">Show all</a>' if q else '') + '</form>',
+            '<p>To see everything for one student, open their sign-up.</p>',
+            f'<table><tr><th>Date</th><th>Students</th><th>Lesson notes</th></tr>{rows}</table>'
+            if lessons else '<p>No lessons found.</p>',
+        ]), '../')
 
 
 def main():
@@ -582,7 +888,7 @@ def main():
     ap.add_argument('--port', type=int, default=8791)
     ap.add_argument('--socket', help='listen on this Unix socket instead of TCP')
     ap.add_argument('--socket-group', help='group allowed to connect to the socket')
-    ap.add_argument('--admin-socket', help='also serve the read-only admin view here')
+    ap.add_argument('--admin-socket', help='also serve the admin view here')
     ap.add_argument('--config')
     args = ap.parse_args()
     cfg = sc.load_config(args.config)

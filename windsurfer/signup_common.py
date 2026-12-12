@@ -73,6 +73,20 @@ CREATE TABLE IF NOT EXISTS events (
     action TEXT NOT NULL,
     note TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS lessons (
+    id INTEGER PRIMARY KEY,
+    lesson_date TEXT NOT NULL,
+    notes TEXT NOT NULL,
+    created_utc TEXT NOT NULL,
+    updated_utc TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS lesson_students (
+    lesson_id INTEGER NOT NULL REFERENCES lessons(id),
+    signup_id INTEGER NOT NULL REFERENCES signups(id),
+    notes TEXT NOT NULL,
+    PRIMARY KEY (lesson_id, signup_id)
+);
+CREATE INDEX IF NOT EXISTS lesson_students_signup ON lesson_students(signup_id);
 """
 SCHEMA_VERSION = 3
 
@@ -325,6 +339,24 @@ def signups_csv(db):
         for r in rows:
             w.writerow([csv_safe(r[c]) for c in cols])
     return out.getvalue()
+
+
+def delete_signup(db, sid):
+    """Delete a sign-up with its events and lesson notes; returns the deleted
+    row (id, name, email) or None."""
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        r = db.execute('SELECT id, name, email FROM signups WHERE id=?', (sid,)).fetchone()
+        if r:
+            db.execute('DELETE FROM events WHERE signup_id=?', (sid,))
+            db.execute('DELETE FROM lesson_students WHERE signup_id=?', (sid,))
+            db.execute('UPDATE signups SET duplicate_of=NULL WHERE duplicate_of=?', (sid,))
+            db.execute('DELETE FROM signups WHERE id=?', (sid,))
+        db.execute('COMMIT')
+    except BaseException:
+        db.execute('ROLLBACK')
+        raise
+    return r
 
 
 def latest_status(db):

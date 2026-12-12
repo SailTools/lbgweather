@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -138,6 +139,79 @@ class SignupTest(unittest.TestCase):
         self.assertIn('bob@example.com', body)
         for bad in ('/admin/999999', '/admin/x', '/api/waiver', '/admin'):
             self.assertEqual(self.admin_get(bad)[0], 404, bad)
+
+    def admin_post(self, path, fields, origin=ORIGIN):
+        self.admin_get('/admin/')  # start the admin server
+        body = urllib.parse.urlencode(fields, doseq=True)
+        c = http.client.HTTPConnection('127.0.0.1', self.adm.server_address[1], timeout=5)
+        c.request('POST', path, body, {'Content-Type': 'application/x-www-form-urlencoded',
+                                       **({'Origin': origin} if origin else {})})
+        r = c.getresponse()
+        return r.status, r.getheader('Location'), r.read().decode()
+
+    def test_lessons(self):
+        _, a = self.post(self.adult(email='les1@example.com', name='Ann Lesson',
+                                    signer_name='Ann Lesson'))
+        _, b = self.post(self.adult(email='les2@example.com', name='Ben Lesson',
+                                    signer_name='Ben Lesson'))
+        a, b = a['id'], b['id']
+        st, _, body = self.admin_get(f'/admin/sessions/new?student={a}')
+        self.assertEqual(st, 200)
+        self.assertIn(f'value="{a}" id="s{a}" checked', body)
+        # ticked, and noted-but-not-ticked, students are both included
+        st, loc, _ = self.admin_post('/admin/sessions/new', {
+            'date': '2026-12-12', 'notes': 'Light NW\n<b>uphauling</b>', 's': [str(a)],
+            f'note_{a}': 'Good stance', f'note_{b}': 'Needs to look up'})
+        self.assertEqual(st, 303)
+        lid = int(loc)
+        st, _, body = self.admin_get(f'/admin/sessions/{lid}')
+        self.assertIn('&lt;b&gt;uphauling', body)
+        self.assertIn('Good stance', body)
+        self.assertIn('Needs to look up', body)
+        st, _, body = self.admin_get(f'/admin/{a}')
+        self.assertIn('Good stance', body)
+        self.assertNotIn('Needs to look up', body)
+        self.assertIn('Consistency check: <b>OK', body)
+        st, _, body = self.admin_get('/admin/sessions/?q=look+up')
+        self.assertIn(f'href="{lid}"', body)
+        st, _, body = self.admin_get('/admin/sessions/?q=50%25')
+        self.assertIn('No lessons found', body)
+        # edit: drop Ben
+        st, loc, _ = self.admin_post(f'/admin/sessions/{lid}/edit', {
+            'date': '2026-12-13', 'notes': 'Edited', 's': [str(a)], f'note_{a}': 'Better'})
+        self.assertEqual((st, loc), (303, f'../{lid}'))
+        st, _, body = self.admin_get(f'/admin/{b}')
+        self.assertIn('No lessons recorded', body)
+        st, _, body = self.admin_get(f'/admin/{a}')
+        self.assertIn('Sun 13 Dec 2026', body)
+        # bad input is shown again with an error
+        st, _, body = self.admin_post('/admin/sessions/new', {'date': '2026-02-30', 'notes': 'kept'})
+        self.assertEqual(st, 400)
+        self.assertIn('valid date', body)
+        self.assertIn('>kept</textarea>', body)
+        st, _, body = self.admin_post('/admin/sessions/new', {'date': '2026-12-01', 'notes': ''})
+        self.assertEqual(st, 400)
+        st, _, body = self.admin_post('/admin/sessions/new', {'date': '2026-12-01', 's': ['999999']})
+        self.assertEqual(st, 400)
+        # cross-site posts are refused
+        for origin in (None, 'https://evil.example'):
+            st, _, _ = self.admin_post(f'/admin/sessions/{lid}/delete', {}, origin)
+            self.assertEqual(st, 403)
+        # deleting a student removes their lesson notes
+        st, _, body = self.admin_get(f'/admin/{a}/delete')
+        self.assertIn('notes from 1 lesson', body)
+        self.assertEqual(self.admin_post(f'/admin/{a}/delete', {'confirm': str(b)})[0], 404)
+        self.assertIsNotNone(self.row(a))
+        st, loc, _ = self.admin_post(f'/admin/{a}/delete', {'confirm': str(a)})
+        self.assertEqual((st, loc), (303, '../'))
+        self.assertIsNone(self.row(a))
+        st, _, body = self.admin_get(f'/admin/sessions/{lid}')
+        self.assertIn('No students recorded', body)
+        st, loc, _ = self.admin_post(f'/admin/sessions/{lid}/delete', {})
+        self.assertEqual((st, loc), (303, '../'))
+        self.assertEqual(self.admin_get(f'/admin/sessions/{lid}')[0], 404)
+        self.assertEqual(self.admin_post(f'/admin/sessions/{lid}/edit', {'date': '2026-12-01',
+                                                                         'notes': 'x'})[0], 404)
 
     def test_public_has_no_admin(self):
         c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)

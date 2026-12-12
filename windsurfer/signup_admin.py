@@ -5,8 +5,9 @@
   show ID                    full signed record and waiver, for printing
   csv                        all sign-ups as CSV on stdout
   status ID ACTION [NOTE]    record an event (e.g. contacted, attended, cancelled)
-  delete ID                  permanently delete a sign-up (test entries, deletion
-                             requests); backups keep it until they expire (30 days)
+  delete ID                  permanently delete a sign-up and its lesson notes (test
+                             entries, deletion requests); backups keep it until they
+                             expire (30 days)
   verify                     check records haven't changed since signing
   mail                       send queued confirmation/notification emails
   backup                     SQLite online backup, keeps the newest 30
@@ -87,16 +88,10 @@ def cmd_status(db, args):
 
 
 def cmd_delete(db, args):
-    sid = int(args[0])
-    r = db.execute('SELECT id, name, email FROM signups WHERE id=?', (sid,)).fetchone()
+    r = sc.delete_signup(db, int(args[0]))
     if not r:
         sys.exit('no such sign-up')
-    db.execute('BEGIN')
-    db.execute('DELETE FROM events WHERE signup_id=?', (sid,))
-    db.execute('UPDATE signups SET duplicate_of=NULL WHERE duplicate_of=?', (sid,))
-    db.execute('DELETE FROM signups WHERE id=?', (sid,))
-    db.execute('COMMIT')
-    print(f"deleted #{sid} {r['name']} <{r['email']}>")
+    print(f"deleted #{r['id']} {r['name']} <{r['email']}>")
 
 
 def cmd_verify(db, args):
