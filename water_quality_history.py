@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Build water_quality_reports/history.html: weekly NCA results for the
-Yarralumla sites against rainfall and air temperature.
+"""Build water_quality_reports/history.html: weekly NCA results for
+each Lake Burley Griffin site against rainfall and air temperature.
 
 Reads the archived results PDFs (see water_quality.py), takes the daily
 rainfall and maximum temperature from the Open-Meteo archive, and writes a
@@ -20,6 +20,7 @@ import csv
 import io
 import json
 import os
+import re
 import statistics
 import sys
 import time
@@ -30,7 +31,22 @@ import requests
 import wq_pdf
 
 REPORT_DIR = 'water_quality_reports'
-SITES = [('LBG514', 'Yarralumla Beach'), ('LBG533', 'Yarralumla Bay')]
+# Site codes as named in the PDFs, using the NCA map's area name where it
+# differs. The first two stay first so the older CSV columns keep their place.
+SITES = [
+    ('LBG514', 'Yarralumla Beach'),
+    ('LBG533', 'Yarralumla Bay'),
+    ('LBG510', 'Lotus Bay'),
+    ('LBG511', 'West Basin (Ferry Terminal)'),
+    ('LBG512', 'East Basin'),
+    ('LBG515', 'Black Mountain Beach'),
+    ('LBG516', 'Weston Park East'),
+    ('LBG517', 'Weston Park West'),
+    ('LBG538', 'Central Basin'),        # PDFs: Captain Cook Memorial Globe
+    ('LBG539', 'Acton West'),
+    ('LBG555', 'Floating Sauna'),       # sampled from November 2026
+]
+DEFAULT_SITE = 'LBG533'
 LAT, LON = -35.30, 149.10
 ARCHIVE_URL = 'https://archive-api.open-meteo.com/v1/archive'
 REBUILD_AGE_S = 86400
@@ -168,14 +184,27 @@ def weather_cols(weather, d, prefix=''):
     return {prefix + 'rain7': rain7, prefix + 'rain3': rain3, prefix + 'tmax7': tmax7}
 
 
+def with_unknown(codes):
+    """SITES plus any site codes not listed there, named by their code."""
+    known = {c for c, _ in SITES}
+    return SITES + [(c, c) for c in sorted(set(codes) - known)]
+
+
+def row_sites(rows):
+    """[(code, name)] for the sites in rows, in column order."""
+    codes = {m.group(1) for r in rows for m in
+             (re.match(r'(LBG\d{3})_date$', k) for k in r) if m}
+    return [s for s in with_unknown(codes) if s[0] in codes]
+
+
 def build_rows(results, weather):
-    """One row per report: report-date weather (for the chart bars), then per
-    site its own sample date, weather before that date and results."""
+    """One row per report: report-date weather, then per site its own sample
+    date, weather before that date and results."""
     rows = []
     for sd in sorted(results):
         row = {'date': sd}
         row.update(weather_cols(weather, date.fromisoformat(sd)))
-        for code, _ in SITES:
+        for code, _ in with_unknown(results[sd]):
             s = results[sd].get(code)
             if not s:
                 continue
@@ -188,13 +217,10 @@ def build_rows(results, weather):
     return rows
 
 
-CSV_COLS = ['date', 'rain7', 'rain3', 'tmax7'] + [
-    '%s_%s' % (c, m) for c, _ in SITES
-    for m in ['date', 'rain7', 'rain3', 'tmax7'] + METRICS]
-
-
 def to_csv(rows):
-    cols = CSV_COLS
+    cols = ['date', 'rain7', 'rain3', 'tmax7'] + [
+        '%s_%s' % (c, m) for c, _ in row_sites(rows)
+        for m in ['date', 'rain7', 'rain3', 'tmax7'] + METRICS]
     buf = io.StringIO()
     w = csv.DictWriter(buf, fieldnames=cols)
     w.writeheader()
@@ -220,7 +246,7 @@ PAGE = r'''<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Yarralumla Water Quality History</title>
+<title>Lake Burley Griffin Water Quality History</title>
 <script src="/js/chart.js"></script>
 <script src="/js/chartjs-adapter-date-fns.js"></script>
 <style>
@@ -235,6 +261,10 @@ h1 { font-size: 22px; margin: 8px 0 4px; }
 .chart.short { height: 200px; }
 .range button { font-size: 14px; padding: 4px 12px; border: 1px solid #3498db; background: #fff; color: #3498db; border-radius: 4px; cursor: pointer; }
 .range button.on { background: #3498db; color: #fff; }
+.range button:disabled { border-color: #ccc; color: #aaa; cursor: default; }
+.range label { display: inline-block; margin: 0 12px 6px 0; }
+.range select { font-size: 16px; padding: 4px 6px; max-width: 100%; }
+#summary { font-size: 13px; color: #7f8c8d; margin-top: 6px; }
 table { border-collapse: collapse; font-size: 13px; width: 100%; }
 th, td { padding: 4px 6px; border-bottom: 1px solid #eee; text-align: right; white-space: nowrap; }
 th:first-child, td:first-child { text-align: left; }
@@ -246,22 +276,26 @@ a { color: #3498db; }
 </head>
 <body>
 <main>
-<h1>Yarralumla Water Quality History</h1>
-<div class="sub">NCA weekly beach monitoring results for Yarralumla Beach (LBG514) and Yarralumla Bay (LBG533),
+<h1>Lake Burley Griffin Water Quality History</h1>
+<div class="sub">NCA weekly monitoring results for the selected site,
 with rainfall and maximum air temperature over the 7 days before each sample.
 Updated __UPDATED__.</div>
-<div class="card range">Show: <span id="ranges"></span></div>
+<div class="card range">
+<label>Site: <select id="site"></select></label>
+<span id="ranges"></span>
+<div id="summary"></div>
+</div>
 
 <div class="card"><h2>Enterococci (bacteria) and rainfall</h2>
-<p class="note">MPN/100mL, log scale. Bars: rainfall in the 7 days before the report's sample date. Hover a point for the weather before that site's own sample (a site is sometimes resampled a day or two later).</p>
+<p class="note">MPN/100mL, log scale. Bars: rainfall in the 7 days before the sample.</p>
 <div class="chart"><canvas id="cEntero"></canvas></div></div>
 
 <div class="card"><h2>Blue-green algae and air temperature</h2>
-<p class="note">Total cyanobacteria cells/mL, log scale. Line: highest air temperature in the 7 days before the report's sample date. Hover a point for the weather before that site's own sample (a site is sometimes resampled a day or two later).</p>
+<p class="note">Total cyanobacteria cells/mL, log scale. Dashed line: highest air temperature in the 7 days before the sample.</p>
 <div class="chart"><canvas id="cAlgae"></canvas></div></div>
 
 <div class="card"><h2>Proposed recreational alert level</h2>
-<p class="note">The lab's proposed blue-green algae alert level for each site (reported from October 2025).</p>
+<p class="note">The lab's proposed blue-green algae alert level for the site (reported from October 2025).</p>
 <div class="chart short"><canvas id="cAlert"></canvas></div></div>
 
 <div class="card"><h2>Water temperature</h2>
@@ -269,30 +303,41 @@ Updated __UPDATED__.</div>
 <div class="chart"><canvas id="cTemp"></canvas></div></div>
 
 <div class="card"><h2>Turbidity and rainfall</h2>
-<p class="note">NTU. Bars: rainfall in the 7 days before the report's sample date. Hover a point for the weather before that site's own sample (a site is sometimes resampled a day or two later).</p>
+<p class="note">NTU. Bars: rainfall in the 7 days before the sample.</p>
 <div class="chart"><canvas id="cTurb"></canvas></div></div>
 
 <div class="card"><h2>Correlations</h2>
 <p class="note">Spearman rank correlation for the selected period (+1: rise together, &minus;1: one rises as the other falls, near 0: no relationship).
-Small samples give noisy values; n is the number of weeks with both values.
-Weather is for the days before each site's own sample date.</p>
+Small samples give noisy values; n is the number of weeks with both values.</p>
 <div class="scroll"><table id="corr"></table></div></div>
 
 <div class="card"><h2>Data</h2>
-<p class="note">Download: <a href="history_data.csv">history_data.csv</a> &middot; <a href="history_data.json">history_data.json</a> &middot;
+<p class="note">Download (all sites): <a href="history_data.csv">history_data.csv</a> &middot; <a href="history_data.json">history_data.json</a> &middot;
 <a href="./">source PDFs</a>. Lab values reported as limits (e.g. &lt;10) are shown as the limit.
+A site is sometimes resampled a day or two after the rest of the lake; its own sample date is used throughout.
 Weather: <a href="https://open-meteo.com/">Open-Meteo</a> historical data for the lake (modelled, not a rain gauge).</p>
 <div class="scroll"><table id="data"></table></div></div>
 </main>
 <script>
 const ROWS = __DATA__;
 const SITES = __SITES__;
-const COLOURS = ['#e67e22', '#2980b9'];
+const SITE_COLOUR = '#2980b9';
 const RAIN = 'rgba(52, 152, 219, 0.25)', AIR = '#c0392b';
 const charts = {};
 
-function sel(range) {
-    return range === 'all' ? ROWS : ROWS.filter(r => r.date.startsWith(range));
+function siteRows(code) {
+    // one record per report for this site, dated by its own sample (a
+    // resampled site is later than the report). Reports without the site are
+    // kept, as gaps, only between its first and last results.
+    const has = ROWS.map(r => !!r[code + '_date']);
+    return ROWS.slice(has.indexOf(true), has.lastIndexOf(true) + 1).map(r => {
+        const own = !!r[code + '_date'], v = k => own ? r[code + '_' + k] : null;
+        const w = k => own ? r[code + '_' + k] : r[k];
+        return {report: r.date, date: own ? r[code + '_date'] : r.date, own,
+                rain3: w('rain3'), rain7: w('rain7'), tmax7: w('tmax7'),
+                enterococci: v('enterococci'), bga_cells: v('bga_cells'),
+                water_temp: v('water_temp'), turbidity: v('turbidity'), alert: v('alert')};
+    });
 }
 function num(v) {
     return typeof v === 'number' ? v : null;
@@ -301,31 +346,18 @@ function pts(rows, key) {
     // nulls, not omitted points, so missing weeks break the line
     return rows.map(r => ({x: r.date, y: num(r[key])}));
 }
-function siteWeather(r, code) {
-    // weather before this site's own sample date
-    const f = v => v === null || v === undefined ? '?' : v;
-    if (!r[code + '_date']) return '';
-    return 'rain ' + f(r[code + '_rain3']) + ' mm (3 days), ' + f(r[code + '_rain7']) +
-        ' mm (7 days), max air ' + f(r[code + '_tmax7']) + '°C';
-}
-function siteDate(r, code) {
-    // a resampled site has its own, later, date
-    return r[code + '_date'] || r.date;
-}
-function siteLines(rows, metric) {
-    return SITES.map(([code, name], i) => ({
-        type: 'line', label: name,
-        data: rows.map(r => ({x: siteDate(r, code), y: num(r[code + '_' + metric]),
-                              before: siteWeather(r, code)})),
-        borderColor: COLOURS[i], backgroundColor: COLOURS[i], tension: 0.2,
-        pointRadius: 3, spanGaps: false, yAxisID: 'y', order: 1}));
+function siteLine(rows, metric, label) {
+    return {type: 'line', label, data: pts(rows, metric),
+            borderColor: SITE_COLOUR, backgroundColor: SITE_COLOUR, tension: 0.2,
+            pointRadius: 3, spanGaps: false, yAxisID: 'y', order: 1};
 }
 function rainBars(rows) {
-    return {type: 'bar', label: 'Rain, 7 days before report date (mm)', data: pts(rows, 'rain7'),
-            backgroundColor: RAIN, yAxisID: 'y2', order: 2, barPercentage: 1, categoryPercentage: 1};
+    return {type: 'bar', label: 'Rain, 7 days before (mm)', data: pts(rows, 'rain7'),
+            backgroundColor: RAIN, yAxisID: 'y2', order: 2, maxBarThickness: 40,
+            barPercentage: 1, categoryPercentage: 1};
 }
 function airLine(rows, axis) {
-    return {type: 'line', label: 'Max air temp, 7 days before report date (°C)', data: pts(rows, 'tmax7'),
+    return {type: 'line', label: 'Max air temp, 7 days before (°C)', data: pts(rows, 'tmax7'),
             borderColor: AIR, backgroundColor: AIR, borderDash: [5, 4], pointRadius: 2,
             yAxisID: axis, order: 0};
 }
@@ -336,32 +368,31 @@ function levelOf(v) {
     return i < 0 ? null : i;
 }
 function alertChart(rows) {
-    // offset the two sites slightly so equal levels don't hide each other
-    const ds = SITES.map(([code, name], i) => ({
-        type: 'line', label: name, stepped: 'middle', spanGaps: false,
-        data: rows.map(r => {
-            const l = levelOf(r[code + '_alert']);
-            return {x: siteDate(r, code), y: l === null ? null : l + (i ? -0.08 : 0.08), level: l};
-        }),
-        borderColor: COLOURS[i], borderWidth: 2, pointRadius: 5,
-        pointBackgroundColor: ctx => ctx.raw && ctx.raw.level !== null ? LEVEL_COLOURS[ctx.raw.level] : COLOURS[i],
-        pointBorderColor: COLOURS[i]}));
-    const o = opts('', 'linear');
-    o.scales.y = {min: -0.4, max: 4.4, ticks: {stepSize: 1, callback: v => LEVELS[v] || ''}};
-    o.plugins.tooltip.callbacks.label = ctx => ctx.dataset.label + ': ' +
-        (ctx.raw.level === null ? 'not reported' : LEVELS[ctx.raw.level]);
+    const ds = [{
+        type: 'line', label: 'Alert level', stepped: 'middle', spanGaps: false,
+        data: rows.map(r => ({x: r.date, y: levelOf(r.alert)})),
+        borderColor: SITE_COLOUR, borderWidth: 2, pointRadius: 5,
+        pointBackgroundColor: ctx => ctx.raw && ctx.raw.y !== null ? LEVEL_COLOURS[ctx.raw.y] : SITE_COLOUR,
+        pointBorderColor: SITE_COLOUR}];
+    const o = opts(rows, '', 'linear');
+    o.scales.y = {min: -0.4, max: 4.4, ticks: {callback: v => LEVELS[v] || ''},
+                  afterBuildTicks: axis => { axis.ticks = LEVELS.map((_, value) => ({value})); }};
+    o.plugins.legend.display = false;
+    o.plugins.tooltip = {callbacks: {label: ctx => LEVELS[ctx.raw.y] || 'not reported'}};
     return [ds, o];
 }
-function opts(yTitle, yType, y2Title) {
+function opts(rows, yTitle, yType, y2Title) {
+    // month ticks suit a year; a short series needs finer ones
+    const days = (new Date(rows[rows.length - 1].date) - new Date(rows[0].date)) / 864e5;
     const o = {
         responsive: true, maintainAspectRatio: false, interaction: {mode: 'x', intersect: false},
         scales: {
-            x: {type: 'time', time: {unit: 'month', tooltipFormat: 'EEE d MMM yyyy'}},
+            x: {type: 'time', time: {unit: days > 100 ? 'month' : days > 14 ? 'week' : 'day',
+                                     isoWeekday: true, tooltipFormat: 'EEE d MMM yyyy',
+                                     displayFormats: {day: 'd MMM', week: 'd MMM'}}},
             y: {type: yType, title: {display: true, text: yTitle}},
         },
-        plugins: {legend: {position: 'bottom'},
-                  tooltip: {callbacks: {afterLabel: ctx => ctx.raw && ctx.raw.before ?
-                      '  before sampling: ' + ctx.raw.before : ''}}},
+        plugins: {legend: {position: 'bottom'}},
     };
     if (y2Title) o.scales.y2 = {position: 'right', title: {display: true, text: y2Title},
                                 grid: {drawOnChartArea: false}, beginAtZero: true};
@@ -399,25 +430,19 @@ function esc(s) {
 }
 
 function corrTable(rows) {
-    // weather before each site's own sample date
     const drivers = [['rain3', 'Rain, 3 days before'], ['rain7', 'Rain, 7 days before'],
                      ['tmax7', 'Max air temp, 7 days'], ['water_temp', 'Water temperature']];
     const results = [['enterococci', 'Enterococci'], ['bga_cells', 'Blue-green algae'],
                      ['turbidity', 'Turbidity'], ['water_temp', 'Water temperature']];
-    let h = '<thead><tr><th></th>' + SITES.map(([, n]) =>
-        results.map(([, rn]) => '<th>' + esc(n) + '<br>' + esc(rn) + '</th>').join('')).join('') + '</tr></thead><tbody>';
+    let h = '<thead><tr><th></th>' + results.map(([, rn]) => '<th>' + esc(rn) + '</th>').join('') + '</tr></thead><tbody>';
     for (const [dk, dn] of drivers) {
         h += '<tr><td>' + esc(dn) + '</td>';
-        for (const [code] of SITES) {
-            for (const [rk] of results) {
-                const a = code + '_' + dk;
-                const b = code + '_' + rk;
-                if (a === b) { h += '<td></td>'; continue; }
-                const [rho, n] = spearman(rows, a, b);
-                h += rho === null ? '<td>n=' + n + '</td>' :
-                    '<td class="' + (rho > 0.3 ? 'pos' : rho < -0.3 ? 'neg' : '') + '">' +
-                    rho.toFixed(2) + ' <small>(n=' + n + ')</small></td>';
-            }
+        for (const [rk] of results) {
+            if (dk === rk) { h += '<td></td>'; continue; }
+            const [rho, n] = spearman(rows, dk, rk);
+            h += rho === null ? '<td>n=' + n + '</td>' :
+                '<td class="' + (rho > 0.3 ? 'pos' : rho < -0.3 ? 'neg' : '') + '">' +
+                rho.toFixed(2) + ' <small>(n=' + n + ')</small></td>';
         }
         h += '</tr>';
     }
@@ -425,44 +450,69 @@ function corrTable(rows) {
 }
 
 function dataTable(rows) {
+    const cols = [['rain3', 'Rain 3d (mm)'], ['rain7', 'Rain 7d (mm)'], ['tmax7', 'Max air 7d (°C)'],
+                  ['enterococci', 'Enterococci'], ['bga_cells', 'Algae (cells/mL)'],
+                  ['water_temp', 'Water (°C)'], ['turbidity', 'Turbidity (NTU)'], ['alert', 'Alert']];
     const fmt = v => v === null || v === undefined ? '' : esc(v);
-    const cols = [['date', 'resampled'], ['enterococci', 'Entero'], ['bga_cells', 'Algae'],
-                  ['water_temp', 'Water °C'], ['turbidity', 'NTU'], ['alert', 'Alert']];
-    let h = '<thead><tr><th>Sample date</th><th>Rain 3d</th><th>Rain 7d</th><th>Max air 7d</th>' +
-        // a resampled site shows its own date and the weather before it
-        SITES.map(([, n]) => cols.map(([, cn]) => '<th>' + esc(n.replace('Yarralumla ', '')) + ' ' + cn + '</th>').join('')).join('') +
-        '</tr></thead><tbody>';
+    let h = '<thead><tr><th>Sample date</th>' + cols.map(([, n]) => '<th>' + esc(n) + '</th>').join('') + '</tr></thead><tbody>';
     for (const r of rows.slice().reverse()) {
-        h += '<tr><td>' + esc(r.date) + '</td><td>' + fmt(r.rain3) + '</td><td>' + fmt(r.rain7) + '</td><td>' + fmt(r.tmax7) + '</td>' +
-            SITES.map(([code]) => cols.map(([k]) => '<td>' +
-                (k === 'date' ? (r[code + '_date'] && r[code + '_date'] !== r.date ?
-                                 esc(r[code + '_date']) + '<br><small>' + esc(siteWeather(r, code)) + '</small>' : '')
-                              : fmt(r[code + '_' + k])) + '</td>').join('')).join('') + '</tr>';
+        h += '<tr><td>' + esc(r.date) + (r.date === r.report ? '' : ' <small>(report ' + esc(r.report) + ')</small>') +
+            (r.own ? '' : ' <small>(not sampled)</small>') + '</td>' +
+            cols.map(([k]) => '<td>' + fmt(r[k]) + '</td>').join('') + '</tr>';
     }
     document.getElementById('data').innerHTML = h + '</tbody>';
 }
 
-function show(range) {
-    const rows = sel(range);
-    document.querySelectorAll('#ranges button').forEach(b => b.classList.toggle('on', b.dataset.r === range));
-    draw('cEntero', [...siteLines(rows, 'enterococci'), rainBars(rows)], opts('MPN/100mL', 'logarithmic', 'Rain (mm)'));
-    draw('cAlgae', [...siteLines(rows, 'bga_cells'), airLine(rows, 'y2')], opts('cells/mL', 'logarithmic', 'Air °C'));
-    draw('cAlert', ...alertChart(rows));
-    const t = opts('°C', 'linear');
-    draw('cTemp', [...siteLines(rows, 'water_temp'), airLine(rows, 'y')], t);
-    draw('cTurb', [...siteLines(rows, 'turbidity'), rainBars(rows)], opts('NTU', 'linear', 'Rain (mm)'));
-    corrTable(rows);
-    dataTable(rows);
-    history.replaceState(null, '', '#' + range);
-}
-
 const years = [...new Set(ROWS.map(r => r.date.slice(0, 4)))].sort().reverse();
 const ranges = [...years, 'all'];
+const siteSel = document.getElementById('site');
+let site = '__DEFAULT_SITE__', range = years.includes('__DEFAULT_YEAR__') ? '__DEFAULT_YEAR__' : ranges[0];
+
+function inRange(rows, rg) {
+    return rg === 'all' ? rows : rows.filter(r => r.report.startsWith(rg));
+}
+function show() {
+    const all = siteRows(site);
+    const has = rg => inRange(all, rg).some(r => r.own);
+    // a site added recently has no results in the earlier years
+    const shown = has(range) ? range : ranges.find(has);
+    const rows = inRange(all, shown);
+    siteSel.value = site;
+    for (const b of buttons) {
+        b.classList.toggle('on', b.dataset.r === shown);
+        b.disabled = !has(b.dataset.r);
+    }
+    const own = rows.filter(r => r.own);
+    document.getElementById('summary').textContent = 'NCA site ' + site + ': ' + own.length +
+        (own.length === 1 ? ' sample, ' + own[0].date :
+         ' samples, ' + own[0].date + ' to ' + own[own.length - 1].date);
+    draw('cEntero', [siteLine(rows, 'enterococci', 'Enterococci'), rainBars(rows)], opts(rows, 'MPN/100mL', 'logarithmic', 'Rain (mm)'));
+    draw('cAlgae', [siteLine(rows, 'bga_cells', 'Blue-green algae'), airLine(rows, 'y2')], opts(rows, 'cells/mL', 'logarithmic', 'Air °C'));
+    draw('cAlert', ...alertChart(rows));
+    draw('cTemp', [siteLine(rows, 'water_temp', 'Water temperature'), airLine(rows, 'y')], opts(rows, '°C', 'linear'));
+    draw('cTurb', [siteLine(rows, 'turbidity', 'Turbidity'), rainBars(rows)], opts(rows, 'NTU', 'linear', 'Rain (mm)'));
+    corrTable(rows);
+    dataTable(rows);
+    history.replaceState(null, '', '#' + site + '-' + shown);
+}
+function readHash() {
+    // "#LBG533-2026"; either part may be missing, so old "#2026" links work
+    for (const p of location.hash.slice(1).split('-')) {
+        if (SITES.some(([code]) => code === p)) site = p;
+        else if (ranges.includes(p)) range = p;
+    }
+}
+
+for (const [code, name] of SITES.slice().sort((a, b) => a[1].localeCompare(b[1])))
+    siteSel.add(new Option(name, code));
+siteSel.addEventListener('change', () => { site = siteSel.value; show(); });
 document.getElementById('ranges').innerHTML = ranges.map(r =>
     '<button data-r="' + r + '">' + (r === 'all' ? 'All years' : r) + '</button>').join(' ');
-document.querySelectorAll('#ranges button').forEach(b => b.addEventListener('click', () => show(b.dataset.r)));
-const want = location.hash.slice(1);
-show(ranges.includes(want) ? want : (years.includes('__DEFAULT_YEAR__') ? '__DEFAULT_YEAR__' : ranges[0]));
+const buttons = document.querySelectorAll('#ranges button');
+buttons.forEach(b => b.addEventListener('click', () => { range = b.dataset.r; show(); }));
+window.addEventListener('hashchange', () => { readHash(); show(); });
+readHash();
+show();
 </script>
 </body>
 </html>
@@ -474,7 +524,8 @@ def render(rows, default_year):
         # safe inside <script>
         return json.dumps(v).replace('</', '<\\/')
     return (PAGE.replace('__DATA__', js(rows))
-            .replace('__SITES__', js(SITES))
+            .replace('__SITES__', js(row_sites(rows)))
+            .replace('__DEFAULT_SITE__', DEFAULT_SITE)
             .replace('__DEFAULT_YEAR__', default_year)
             .replace('__UPDATED__', time.strftime('%d %b %Y %H:%M')))
 
