@@ -161,6 +161,9 @@
             text-align: center;
             box-shadow: 0 2px 4px rgba(0,0,0,0.1);
         }
+        a.condition-card {
+            text-decoration: none;
+        }
         .condition-card .value {
             font-size: 2em;
             font-weight: bold;
@@ -718,6 +721,11 @@
                 <div class="value" id="humidity">--<span class="unit">%</span></div>
                 <div class="label">Humidity</div>
             </div>
+            <a class="condition-card" id="waterTempCard" href="water_quality_reports/history.html" style="display: none;"
+               title="Median of all sites in the latest NCA water quality report">
+                <div class="value" id="waterTemp"></div>
+                <div class="label">Water Temp <span id="waterTempDate" style="white-space: nowrap;"></span></div>
+            </a>
         </div>
 
         <div class="chart-container">
@@ -786,7 +794,7 @@
                 <small style="font-weight: normal; color: #7f8c8d; font-size: 0.6em;">
                     <a href="https://www.nca.gov.au/environment/lake-burley-griffin/water-quality"
                        target="_blank" style="color: #3498db;">NCA</a> &middot;
-                    <a href="water_quality_reports/history.html" style="color: #3498db;">Yarralumla history</a> &middot;
+                    <a href="water_quality_reports/history.html" style="color: #3498db;">History</a> &middot;
                     <a href="water_quality_reports/" style="color: #3498db;">Lab reports</a>
                 </small>
             </h3>
@@ -880,6 +888,7 @@
         function updateDateDisplay(dateStr) {
             document.getElementById('dateDisplay').textContent = formatDateDisplay(dateStr);
             document.getElementById('dateSelect').value = dateStr;
+            showWaterTemp();
         }
 
         function parseDate(dateStr) {
@@ -2359,6 +2368,31 @@
             document.getElementById('wq-panel')._activeLoc = null;
         }
 
+        // weekly lab median, so only shown with today's conditions
+        let _waterTemp = null;
+
+        async function loadWaterTemp() {
+            try {
+                const response = await fetch('water_quality_reports/water_temp.json', NO_CACHE);
+                if (!response.ok) return;
+                const data = await response.json();
+                if (typeof data.median !== 'number') return;
+                _waterTemp = data;
+                document.getElementById('waterTemp').innerHTML =
+                    `${data.median.toFixed(1)}<span class="unit">&deg;C</span>`;
+                document.getElementById('waterTempDate').textContent = '(' +
+                    parseDate(data.sample_date).toLocaleDateString('en-AU', { day: 'numeric', month: 'short' }) + ')';
+                showWaterTemp();
+            } catch (e) {
+                console.error('Water temperature load error:', e);
+            }
+        }
+
+        function showWaterTemp() {
+            const isToday = document.getElementById('dateSelect').value === getTodayCanberra();
+            document.getElementById('waterTempCard').style.display = _waterTemp && isToday ? '' : 'none';
+        }
+
         async function loadWaterQuality() {
             try {
                 const response = await fetch('water_quality.json', NO_CACHE);
@@ -2488,6 +2522,7 @@
             loadLakeClosureStatus();
             loadForecast();
             loadWaterQuality();
+            loadWaterTemp();
             if (location.hash === '#weekly') {
                 showWeekly();
             } else {
