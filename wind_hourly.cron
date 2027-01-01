@@ -68,5 +68,5 @@ save_state() {
 (check the output below for which)."
     # rebuilds only when a new results PDF arrives or the page is a day old
     run_checked water_quality_history.py \
-        "The Yarralumla water quality history page is not being updated."
+        "The water quality history page, or the front page water temperature, is stale."
 ) >> forecast.log 2>&1

@@ -20,6 +20,7 @@ import csv
 import io
 import json
 import os
+import statistics
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -89,6 +90,19 @@ def parse_reports(report_dir, cache_path):
         out[r['sample_date']] = r['sites']
     write_atomic(cache_path, json.dumps(fresh, indent=1, sort_keys=True))
     return out, problems
+
+
+def write_water_temp(results, path):
+    """Write the median water temperature over all sites in the latest report
+    with any, for the front page."""
+    for sd in sorted(results, reverse=True):
+        temps = [s['water_temp'] for s in results[sd].values()
+                 if s.get('water_temp') is not None]
+        if temps:
+            write_atomic(path, json.dumps({
+                'sample_date': sd, 'sites': len(temps),
+                'median': round(statistics.median(temps), 1)}))
+            return
 
 
 def fetch_weather(start, end, cache_path):
@@ -476,6 +490,8 @@ def main(argv=None):
     out = os.path.join(d, 'history.html')
     # always parse (cached, so cheap) so unreadable reports keep failing
     results, problems = parse_reports(d, os.path.join(d, 'pdf_results.json'))
+    # doesn't need the weather, so it isn't held up by a failed fetch
+    write_water_temp(results, os.path.join(d, 'water_temp.json'))
     # on any failure keep the last good page (rather than one missing a week
     # or with stale weather) and leave it due for a rebuild, so the next run
     # retries and cron keeps reporting the failure until it is fixed
